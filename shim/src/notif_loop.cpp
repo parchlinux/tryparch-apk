@@ -3,6 +3,7 @@
 
 #include "parch/notif_loop.h"
 
+#include <algorithm>
 #include <asm/unistd.h>
 #include <cerrno>
 #include <cstddef>
@@ -15,11 +16,13 @@
 #include <map>
 #include <poll.h>
 #include <string>
+#include <utility>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -45,6 +48,13 @@
 #elif defined(__x86_64__)
 #define SYS_renameat2 316
 #endif
+#endif
+// SECCOMP_ADDFD_FLAG_SETFD (Linux 5.9) installs the fd at a chosen
+// number in the guest, atomically closing whatever was there.  It is
+// the fallback for bind/connect/inotify when pidfd_getfd is blocked
+// by Android's zygote seccomp filter (see handle_bind_connect).
+#ifndef SECCOMP_ADDFD_FLAG_SETFD
+#define SECCOMP_ADDFD_FLAG_SETFD (1UL << 0)
 #endif
 
 namespace parch::shim {
@@ -329,45 +339,126 @@ class Supervisor {
     }
   }
 
-  bool read_guest(pid_t pid, __u64 addr, void* buf, std::size_t len) const {
-    if (addr == 0) return false;
+  // ---- guest memory access ---------------------------------------------
+  //
+  // Primary path is /proc/<pid>/mem with pread64/pwrite64: openat,
+  // pread and pwrite are all on Android's zygote seccomp allowlist
+  // (bionic exposes them), while process_vm_readv/writev are not and
+  // get SIGSYS-TRAPped there.  /proc/<pid>/mem needs ptrace_may_access
+  // on the guest: same uid, descendant of the supervisor, dumpable --
+  // all true for guest processes.  process_vm_* remains as a fallback
+  // for hosts where /proc/<pid>/mem is unavailable; the SIGSYS guard
+  // (sigsys_guard.h) turns a trap there into -ENOSYS instead of a
+  // dead supervisor.  Mem fds are cached per guest pid; a stale fd
+  // (guest exited, pid reused) fails with ESRCH/EIO and is reopened
+  // once before falling back, so it can never read the wrong process.
+
+  int guest_mem_fd(pid_t pid, bool force_reopen) {
+    auto it = mem_fds_.find(pid);
+    if (it != mem_fds_.end()) {
+      if (!force_reopen) return it->second;
+      ::close(it->second);
+      mem_fds_.erase(it);
+    }
+    if (mem_fds_.size() > 256) {
+      for (auto& [cached_pid, fd] : mem_fds_) {
+        (void)cached_pid;
+        ::close(fd);
+      }
+      mem_fds_.clear();
+    }
+    const std::string path = "/proc/" + std::to_string(pid) + "/mem";
+    int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      if (!logged_proc_mem_failure_) {
+        logged_proc_mem_failure_ = true;
+        std::fprintf(stderr,
+                     "[parch-shim] cannot open %s: %s (falling back to "
+                     "process_vm_readv/writev for guest memory)\n",
+                     path.c_str(), std::strerror(errno));
+      }
+      return -1;
+    }
+    mem_fds_[pid] = fd;
+    return fd;
+  }
+
+  // One guest-memory read attempt sequence; returns bytes read or -1.
+  ssize_t guest_pread(pid_t pid, __u64 addr, void* buf, std::size_t len) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const int fd = guest_mem_fd(pid, attempt > 0);
+      if (fd < 0) break;
+      const ssize_t n =
+          ::pread(fd, buf, len, static_cast<off_t>(addr));
+      if (n > 0) return n;
+      // n == 0 with len > 0 means the cached fd pins a dead mm: a
+      // /proc/<pid>/mem fd captures the mm at open time, so after the
+      // guest execve()s it reads the old image and returns 0.  Treat
+      // as failure and reopen (attempt 2), which captures the new mm.
+      last_guest_mem_errno_ = n == 0 ? ESRCH : errno;
+      if (errno == EINTR) {
+        --attempt;
+        continue;
+      }
+      // Stale cached fd or unmapped guest address: reopen once (in
+      // case the pid was reused), then fall through to process_vm.
+    }
     struct iovec local { buf, len };
     struct iovec remote { reinterpret_cast<void*>(static_cast<uintptr_t>(addr)),
                           len };
+    const ssize_t n = ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
+    if (n < 0) last_guest_mem_errno_ = errno;
+    return n;
+  }
+
+  ssize_t guest_pwrite(pid_t pid, __u64 addr, const void* buf,
+                       std::size_t len) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const int fd = guest_mem_fd(pid, attempt > 0);
+      if (fd < 0) break;
+      const ssize_t n =
+          ::pwrite(fd, buf, len, static_cast<off_t>(addr));
+      if (n > 0) return n;
+      last_guest_mem_errno_ = n == 0 ? ESRCH : errno;
+      if (errno == EINTR) {
+        --attempt;
+        continue;
+      }
+    }
+    struct iovec local { const_cast<void*>(buf), len };
+    struct iovec remote { reinterpret_cast<void*>(static_cast<uintptr_t>(addr)),
+                          len };
+    return ::process_vm_writev(pid, &local, 1, &remote, 1, 0);
+  }
+
+  bool read_guest(pid_t pid, __u64 addr, void* buf, std::size_t len) {
+    if (addr == 0) return false;
     std::size_t done = 0;
     while (done < len) {
-      const ssize_t n = ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
+      const ssize_t n = guest_pread(pid, addr + done,
+                                    static_cast<char*>(buf) + done, len - done);
       if (n <= 0) return false;
       done += static_cast<std::size_t>(n);
-      local.iov_base = static_cast<char*>(local.iov_base) + n;
-      local.iov_len -= static_cast<std::size_t>(n);
-      remote.iov_base = static_cast<char*>(remote.iov_base) + n;
-      remote.iov_len -= static_cast<std::size_t>(n);
     }
     return true;
   }
 
-  bool write_guest(pid_t pid, __u64 addr, const void* buf,
-                   std::size_t len) const {
+  bool write_guest(pid_t pid, __u64 addr, const void* buf, std::size_t len) {
     if (addr == 0) return false;
-    struct iovec local { const_cast<void*>(buf), len };
-    struct iovec remote { reinterpret_cast<void*>(static_cast<uintptr_t>(addr)),
-                          len };
     std::size_t done = 0;
     while (done < len) {
-      const ssize_t n = ::process_vm_writev(pid, &local, 1, &remote, 1, 0);
+      const ssize_t n = guest_pwrite(pid, addr + done,
+                                     static_cast<const char*>(buf) + done,
+                                     len - done);
       if (n <= 0) return false;
       done += static_cast<std::size_t>(n);
-      local.iov_base = static_cast<char*>(local.iov_base) + n;
-      local.iov_len -= static_cast<std::size_t>(n);
-      remote.iov_base = static_cast<char*>(remote.iov_base) + n;
-      remote.iov_len -= static_cast<std::size_t>(n);
     }
     return true;
   }
 
   // Read a NUL-terminated guest string.  Returns 0 or an errno.
-  int read_guest_string(pid_t pid, __u64 addr, std::string& out) const {
+  int read_guest_string(pid_t pid, __u64 addr, std::string& out) {
     // NULL path: report as empty and let the caller decide.  Several
     // glibc fd-based wrappers arrive this way, e.g. futimens(fd, NULL)
     // is utimensat(fd, NULL, NULL, 0); path-required callers turn the
@@ -379,27 +470,28 @@ class Supervisor {
     out.clear();
     char chunk[256];
     while (out.size() <= PATH_MAX) {
-      const std::size_t want = sizeof(chunk);
-      struct iovec local { chunk, want };
-      struct iovec remote {
-        reinterpret_cast<void*>(static_cast<uintptr_t>(addr + out.size())),
-        want
-      };
-      const ssize_t n = ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
-      if (n <= 0) return EFAULT;
+      const ssize_t n =
+          guest_pread(pid, addr + out.size(), chunk, sizeof(chunk));
+      if (n <= 0) {
+        // Chunk read hit an unmapped page (string near a page end):
+        // try single bytes before declaring EFAULT.
+        char one = 0;
+        if (guest_pread(pid, addr + out.size(), &one, 1) != 1) {
+          std::fprintf(stderr,
+                       "[parch-shim] guest string read failed: pid=%d "
+                       "addr=%#llx offset=%zu errno=%s\n",
+                       static_cast<int>(pid),
+                       static_cast<unsigned long long>(addr), out.size(),
+                       std::strerror(last_guest_mem_errno_));
+          return EFAULT;
+        }
+        if (one == '\0') return 0;
+        out.push_back(one);
+        continue;
+      }
       for (ssize_t i = 0; i < n; ++i) {
         if (chunk[i] == '\0') return 0;
         out.push_back(chunk[i]);
-      }
-      // A short read at a page boundary with no NUL yet: keep going;
-      // the next read faults if the string really is unterminated.
-      if (static_cast<std::size_t>(n) < want) {
-        // process_vm_readv may stop at an unmapped page; try one byte
-        // at the boundary before declaring EFAULT.
-        char one = 0;
-        if (!read_guest(pid, addr + out.size(), &one, 1)) return EFAULT;
-        if (one == '\0') return 0;
-        out.push_back(one);
       }
     }
     return ENAMETOOLONG;
@@ -599,6 +691,112 @@ class Supervisor {
     return "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(fd);
   }
 
+  // ---- guest fd introspection (for the SETFD fallbacks) ---------------
+  //
+  // When pidfd_getfd is blocked by the outer seccomp filter, the
+  // supervisor cannot duplicate a guest fd.  Instead it creates a
+  // replacement object (socket / inotify instance), performs the
+  // operation on it, and installs it into the guest at the same fd
+  // number with SECCOMP_ADDFD_FLAG_SETFD.  To make the replacement
+  // indistinguishable we need the guest fd's flags and, for sockets,
+  // its type and bound state -- all readable from /proc without
+  // ptrace: fdinfo carries flags (octal, including O_NONBLOCK and
+  // O_CLOEXEC) and ino; /proc/net/unix lists every AF_UNIX socket
+  // (bound or not) with type, state, inode and bound path.  Trapping
+  // socket() to record types instead was rejected: the supervisor
+  // cannot know which fd number the guest will be assigned, and fd
+  // reuse would make the records unreliable.
+
+  bool guest_fd_info(pid_t pid, int fd, long* flags,
+                     unsigned long long* ino) const {
+    const std::string path = "/proc/" + std::to_string(pid) + "/fdinfo/" +
+                             std::to_string(fd);
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return false;
+    char line[256];
+    bool found = false;
+    while (std::fgets(line, sizeof(line), f)) {
+      long value = 0;
+      unsigned long long inode = 0;
+      if (flags && std::sscanf(line, "flags:\t%lo", &value) == 1) {
+        *flags = value;
+        found = true;
+      } else if (ino && std::sscanf(line, "ino:\t%llu", &inode) == 1) {
+        *ino = inode;
+        found = true;
+      }
+    }
+    std::fclose(f);
+    return found;
+  }
+
+  struct UnixSocketInfo {
+    int type = SOCK_STREAM;   // SOCK_STREAM / SOCK_DGRAM / SOCK_SEQPACKET
+    int state = 0;            // 1 unconnected, 3 connected (see unix_diag)
+    std::string bound_path;   // empty when unbound (or abstract)
+    bool found = false;
+  };
+
+  UnixSocketInfo guest_unix_socket_info(pid_t pid, int fd) const {
+    UnixSocketInfo info;
+    unsigned long long ino = 0;
+    if (!guest_fd_info(pid, fd, nullptr, &ino) || ino == 0) return info;
+    FILE* f = std::fopen("/proc/net/unix", "r");
+    if (!f) return info;
+    char line[512];
+    // Header: Num RefCount Protocol Flags Type St Inode Path
+    if (!std::fgets(line, sizeof(line), f)) { std::fclose(f); return info; }
+    for (int scanned = 0; scanned < 100000 && std::fgets(line, sizeof(line), f);
+         ++scanned) {
+      unsigned int type = 0;
+      unsigned int state = 0;
+      unsigned long long inode = 0;
+      int path_offset = 0;
+      if (std::sscanf(line, "%*s %*x %*x %*x %x %x %llu %n", &type, &state,
+                      &inode, &path_offset) < 3)
+        continue;
+      if (inode != ino) continue;
+      info.found = true;
+      info.type = static_cast<int>(type);
+      info.state = static_cast<int>(state);
+      if (path_offset > 0) {
+        std::string path(line + path_offset);
+        while (!path.empty() &&
+               (path.back() == '\n' || path.back() == '\r'))
+          path.pop_back();
+        info.bound_path = path;
+      }
+      break;
+    }
+    std::fclose(f);
+    return info;
+  }
+
+  // Install `srcfd` (supervisor-owned) into the guest at `guest_fd`,
+  // atomically replacing whatever was there.  Deliberately NOT
+  // SECCOMP_ADDFD_FLAG_SEND: SEND would answer the notification with
+  // the fd number as the syscall return value, but bind/connect must
+  // return 0 and inotify_add_watch a watch descriptor.  The guest is
+  // still blocked in the trapped syscall, so answering separately
+  // with NOTIF_SEND right after is race-free for the calling thread.
+  bool install_guest_fd(struct seccomp_notif& req, int srcfd, int guest_fd,
+                        bool cloexec) {
+    if (!id_valid(req)) return false;
+    struct seccomp_notif_addfd addfd {};
+    addfd.id = req.id;
+    addfd.flags = SECCOMP_ADDFD_FLAG_SETFD;
+    addfd.srcfd = static_cast<__u32>(srcfd);
+    addfd.newfd = static_cast<__u32>(guest_fd);
+    addfd.newfd_flags = cloexec ? O_CLOEXEC : 0;
+    return ::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) >= 0;
+  }
+
+  void log_once(bool& flag, const std::string& message) {
+    if (flag) return;
+    flag = true;
+    std::fprintf(stderr, "[parch-shim] %s\n", message.c_str());
+  }
+
   // ---- syscall handlers --------------------------------------------------
 
   void handle_openat(struct seccomp_notif& req, pid_t pid, const __u64* args) {
@@ -712,6 +910,35 @@ class Supervisor {
                                     !(flags & AT_SYMLINK_NOFOLLOW), host_path))
         return respond_errno(req, e);
       r = ::statx(AT_FDCWD, host_path.c_str(), flags, mask, &stx);
+      if (r != 0 && errno == ENOSYS) {
+        // statx blocked by the outer seccomp filter: synthesize the
+        // basic fields from fstatat (btime/mnt_id stay zero, mask
+        // says so).  Better than ENOSYS for callers without fallback.
+        struct stat st {};
+        if (::fstatat(AT_FDCWD, host_path.c_str(), &st,
+                      flags & AT_SYMLINK_NOFOLLOW) != 0)
+          return respond_errno(req, errno);
+        stx.stx_mask = STATX_BASIC_STATS;
+        stx.stx_blksize = static_cast<__u32>(st.st_blksize);
+        stx.stx_nlink = static_cast<__u32>(st.st_nlink);
+        stx.stx_uid = st.st_uid;
+        stx.stx_gid = st.st_gid;
+        stx.stx_mode = static_cast<__u16>(st.st_mode);
+        stx.stx_ino = st.st_ino;
+        stx.stx_size = static_cast<__u64>(st.st_size);
+        stx.stx_blocks = static_cast<__u64>(st.st_blocks);
+        stx.stx_atime = {st.st_atim.tv_sec,
+                         static_cast<__u32>(st.st_atim.tv_nsec), 0};
+        stx.stx_mtime = {st.st_mtim.tv_sec,
+                         static_cast<__u32>(st.st_mtim.tv_nsec), 0};
+        stx.stx_ctime = {st.st_ctim.tv_sec,
+                         static_cast<__u32>(st.st_ctim.tv_nsec), 0};
+        stx.stx_rdev_major = major(st.st_rdev);
+        stx.stx_rdev_minor = minor(st.st_rdev);
+        stx.stx_dev_major = major(st.st_dev);
+        stx.stx_dev_minor = minor(st.st_dev);
+        r = 0;
+      }
       if (r != 0) return respond_errno(req, errno);
     }
     if (!write_guest(pid, args[4], &stx, sizeof(stx)))
@@ -872,7 +1099,13 @@ class Supervisor {
     const long r = ::syscall(SYS_renameat2, AT_FDCWD, old_host.c_str(),
                              AT_FDCWD, new_host.c_str(), flags);
     if (r == 0) return respond(req, 0, 0);
-    return respond_errno(req, errno);
+    const int e = errno;
+    // renameat2 may be blocked by the outer seccomp filter (SIGSYS
+    // guard turns the trap into ENOSYS); plain renameat covers the
+    // flagless case, which is what glibc rename() issues.
+    if (e == ENOSYS && flags == 0)
+      return respond_result(req, ::rename(old_host.c_str(), new_host.c_str()));
+    return respond_errno(req, e);
 #else
     if (flags != 0) return respond_errno(req, EINVAL);
     respond_result(req, ::rename(old_host.c_str(), new_host.c_str()));
@@ -1044,20 +1277,84 @@ class Supervisor {
     if (const int e = resolve_path_arg(pid, AT_FDCWD, args[1], true,
                                        guest_path, host_path))
       return respond_errno(req, e);
-    // Add the watch on a pidfd_getfd duplicate of the guest's inotify
-    // instance (same technique as bind/connect): the watch descriptor
-    // is valid in the guest because it is the same instance.
+    // Preferred: add the watch on a pidfd_getfd duplicate of the
+    // guest's inotify instance (same technique as bind/connect): the
+    // watch descriptor is valid in the guest because it is the same
+    // instance.
     const int pidfd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
-    if (pidfd < 0) return respond_errno(req, errno);
-    const int dup_fd =
-        static_cast<int>(::syscall(SYS_pidfd_getfd, pidfd, guest_fd, 0));
-    const int dup_errno = errno;
-    ::close(pidfd);
-    if (dup_fd < 0) return respond_errno(req, dup_errno);
-    const int wd = ::inotify_add_watch(dup_fd, host_path.c_str(), mask);
-    const int e = errno;
-    ::close(dup_fd);
-    if (wd < 0) return respond_errno(req, e);
+    if (pidfd >= 0) {
+      const int dup_fd =
+          static_cast<int>(::syscall(SYS_pidfd_getfd, pidfd, guest_fd, 0));
+      const int dup_errno = errno;
+      ::close(pidfd);
+      if (dup_fd >= 0) {
+        const int wd = ::inotify_add_watch(dup_fd, host_path.c_str(), mask);
+        const int e = errno;
+        ::close(dup_fd);
+        if (wd < 0) return respond_errno(req, e);
+        return respond(req, wd, 0);
+      }
+      log(pid, req.data.nr,
+          std::string("pidfd_getfd failed: ") + std::strerror(dup_errno) +
+              ", falling back to supervisor inotify instance");
+    }
+
+    // Fallback (pidfd blocked by the outer seccomp filter, the
+    // Android case): the supervisor owns the inotify instance and
+    // installs it into the guest at the same fd number.  Later
+    // add_watch calls on that fd reuse the tracked instance, so
+    // watches accumulate exactly as the guest expects; the inode
+    // check detects the guest closing the fd and reusing the number
+    // for a fresh instance.  Known limitation: watches the guest
+    // somehow added before the first trapped add_watch (impossible
+    // while the filter is installed -- every add_watch is trapped)
+    // would be lost when the instance is replaced.
+    long fd_flags = 0;
+    unsigned long long guest_ino = 0;
+    (void)guest_fd_info(pid, guest_fd, &fd_flags, &guest_ino);
+    const auto key = std::make_pair(pid, guest_fd);
+    auto tracked = inotify_instances_.find(key);
+    if (tracked != inotify_instances_.end()) {
+      if (guest_ino != 0 && tracked->second.inode == guest_ino) {
+        const int wd = ::inotify_add_watch(tracked->second.supervisor_fd,
+                                           host_path.c_str(), mask);
+        if (wd < 0) return respond_errno(req, errno);
+        return respond(req, wd, 0);
+      }
+      ::close(tracked->second.supervisor_fd);
+      inotify_instances_.erase(tracked);
+    }
+    const bool cloexec = (fd_flags & O_CLOEXEC) != 0;
+    const int instance = ::inotify_init1(
+        ((fd_flags & O_NONBLOCK) ? IN_NONBLOCK : 0) |
+        (cloexec ? IN_CLOEXEC : 0));
+    if (instance < 0) return respond_errno(req, errno);
+    const int wd = ::inotify_add_watch(instance, host_path.c_str(), mask);
+    if (wd < 0) {
+      const int e = errno;
+      ::close(instance);
+      return respond_errno(req, e);
+    }
+    if (!install_guest_fd(req, instance, guest_fd, cloexec)) {
+      const int e = errno;
+      ::close(instance);
+      return respond_errno(req, e ? e : EIO);
+    }
+    struct stat st {};
+    const unsigned long long inode =
+        ::fstat(instance, &st) == 0 ? static_cast<unsigned long long>(st.st_ino)
+                                    : 0;
+    if (inotify_instances_.size() > 1024) {
+      for (auto& [old_key, old] : inotify_instances_) {
+        (void)old_key;
+        ::close(old.supervisor_fd);
+      }
+      inotify_instances_.clear();
+    }
+    inotify_instances_[key] = {instance, inode};
+    log_once(logged_setfd_inotify_,
+             "inotify_add_watch via supervisor-owned instance installed "
+             "with SECCOMP_ADDFD_FLAG_SETFD (pidfd_getfd unavailable)");
     respond(req, wd, 0);
   }
 
@@ -1161,10 +1458,109 @@ class Supervisor {
               ", falling back to sockaddr rewrite");
     }
 
-    // Fallback: rewrite the guest sockaddr in place and continue, when
-    // the host path fits the buffer the guest actually passed.
-    if (path_offset + host_path.size() + 1 > addrlen)
-      return respond_errno(req, ENAMETOOLONG);
+    // Fallback 1 (the Android case, pidfd_getfd blocked by the outer
+    // seccomp filter): create a replacement socket in the supervisor,
+    // bind/connect it to the translated host path, and install it
+    // into the guest at the same fd number with
+    // SECCOMP_ADDFD_FLAG_SETFD.  Socket type and bound state come
+    // from /proc/net/unix, O_NONBLOCK/O_CLOEXEC from fdinfo (see
+    // guest_unix_socket_info).  Socket options the guest set before
+    // bind/connect (timeouts, SO_REUSEADDR, credentials) do not
+    // survive replacement; for AF_UNIX session sockets (Wayland,
+    // D-Bus, PipeWire) that is acceptable, and it beats not starting.
+    const UnixSocketInfo sock_info = guest_unix_socket_info(pid, sockfd);
+    const bool already_bound = sock_info.found && !sock_info.bound_path.empty();
+    if (is_bind && already_bound) {
+      // Kernel semantics: bind on an already-bound socket is EINVAL;
+      // a fresh replacement socket would wrongly succeed.
+      return respond_errno(req, EINVAL);
+    }
+    if (!is_bind && sock_info.found && sock_info.state == 3 &&
+        sock_info.type != SOCK_DGRAM) {
+      return respond_errno(req, EISCONN);
+    }
+    // A bound datagram client (bind then connect) would lose its
+    // bound address on replacement.  Prefer the sockaddr rewrite
+    // (fallback 2, preserves the fd) when it fits; otherwise rebind
+    // the replacement to the same host path below.
+    const bool rewrite_fits =
+        path_offset + host_path.size() + 1 <= addrlen;
+    if (!(already_bound && rewrite_fits)) {
+      long fd_flags = 0;
+      (void)guest_fd_info(pid, sockfd, &fd_flags, nullptr);
+      const bool cloexec = (fd_flags & O_CLOEXEC) != 0;
+      const bool nonblock = (fd_flags & O_NONBLOCK) != 0;
+      const int replacement = ::socket(
+          AF_UNIX,
+          sock_info.type | (cloexec ? SOCK_CLOEXEC : 0) |
+              (nonblock ? SOCK_NONBLOCK : 0),
+          0);
+      if (replacement >= 0) {
+        int r = 0;
+        int e = 0;
+        if (!is_bind && already_bound) {
+          // Rebind to the guest's existing bound host path.  The old
+          // socket file must go first; datagrams queued on the old
+          // socket are lost (documented limitation).
+          struct sockaddr_un bound_addr {};
+          bound_addr.sun_family = AF_UNIX;
+          if (sock_info.bound_path.size() < sizeof(bound_addr.sun_path)) {
+            std::memcpy(bound_addr.sun_path, sock_info.bound_path.c_str(),
+                        sock_info.bound_path.size() + 1);
+            ::unlink(sock_info.bound_path.c_str());
+            r = ::bind(replacement,
+                       reinterpret_cast<struct sockaddr*>(&bound_addr),
+                       static_cast<socklen_t>(path_offset +
+                                              sock_info.bound_path.size() + 1));
+            e = errno;
+          } else {
+            r = -1;
+            e = ENAMETOOLONG;
+          }
+        }
+        if (r == 0) {
+          r = is_bind
+                  ? ::bind(replacement,
+                           reinterpret_cast<struct sockaddr*>(&host_addr),
+                           host_len)
+                  : ::connect(replacement,
+                              reinterpret_cast<struct sockaddr*>(&host_addr),
+                              host_len);
+          e = errno;
+        }
+        if (r != 0 && (is_bind || e != EINPROGRESS)) {
+          // Real bind/connect failure: report it, guest fd untouched.
+          ::close(replacement);
+          log(pid, req.data.nr, guest_path + " -> " + host_path + " : " +
+                                    std::strerror(e));
+          return respond_errno(req, e);
+        }
+        if (install_guest_fd(req, replacement, sockfd, cloexec)) {
+          ::close(replacement);
+          log_once(logged_setfd_socket_,
+                   "bind/connect via supervisor-created socket installed "
+                   "with SECCOMP_ADDFD_FLAG_SETFD (pidfd_getfd "
+                   "unavailable)");
+          log(pid, req.data.nr, guest_path + " -> " + host_path);
+          if (r == 0) return respond(req, 0, 0);
+          return respond_errno(req, EINPROGRESS);
+        }
+        // Install failed (guest died, or kernel without SETFD): do
+        // not leave a bound socket file behind for the rewrite
+        // fallback to trip over with EADDRINUSE.
+        ::close(replacement);
+        if (is_bind) ::unlink(host_path.c_str());
+        log(pid, req.data.nr,
+            "SECCOMP_ADDFD_FLAG_SETFD install failed, falling back to "
+            "sockaddr rewrite");
+      }
+    }
+
+    // Fallback 2: rewrite the guest sockaddr in place and continue,
+    // when the host path fits the buffer the guest actually passed.
+    // Preserves the guest fd exactly (options, bound address), at the
+    // cost of mutating the guest's sockaddr buffer.
+    if (!rewrite_fits) return respond_errno(req, ENAMETOOLONG);
     std::vector<char> rewritten(addrlen, '\0');
     std::memcpy(rewritten.data(), &host_addr,
                 path_offset + host_path.size() + 1);
@@ -1216,6 +1612,24 @@ class Supervisor {
   int listener_fd_;
   NotifConfig config_;
   bool initial_exec_used_ = false;
+  // Cached /proc/<pid>/mem fds for guest memory access (see
+  // guest_mem_fd).  Supervisor is single-threaded.
+  std::map<pid_t, int> mem_fds_;
+  int last_guest_mem_errno_ = 0;
+  bool logged_proc_mem_failure_ = false;
+  bool logged_setfd_socket_ = false;
+  bool logged_setfd_inotify_ = false;
+  // Guest inotify instances the supervisor created via the SETFD
+  // fallback, keyed by (guest pid, guest fd): later add_watch calls
+  // on the same fd must add to the same instance or earlier watches
+  // would be lost.  Validated against the fd's inode so fd reuse by
+  // a new instance is detected.  The supervisor keeps its copy open;
+  // bounded, cleared wholesale past a sane session size.
+  struct InotifyInstance {
+    int supervisor_fd;
+    unsigned long long inode;
+  };
+  std::map<std::pair<pid_t, int>, InotifyInstance> inotify_instances_;
   // Guest cwd per guest tid, for chdir() calls the supervisor answers
   // itself (see handle_chdir).  Bounded; cleared wholesale if it ever
   // grows past a sane session size (pid reuse makes stale entries a
@@ -1227,7 +1641,21 @@ class Supervisor {
 
 int run_notif_loop(int listener_fd, const NotifConfig& config,
                    const std::atomic<bool>* stop) {
+  // Always logged (session.log on Android): proves the supervisor is
+  // up, and the first-notification line below proves the guest is
+  // actually issuing trapped syscalls -- the two facts that split
+  // "guest never started" from "supervisor died" in a bug report.
+  std::fprintf(stderr,
+               "[parch-shim] supervisor ready: rootfs=%s runtime_dir=%s "
+               "shared_dir=%s fake_root=%d\n",
+               config.rootfs.c_str(),
+               config.runtime_dir.empty() ? "(none)"
+                                          : config.runtime_dir.c_str(),
+               config.shared_dir.empty() ? "(none)"
+                                         : config.shared_dir.c_str(),
+               config.fake_root ? 1 : 0);
   Supervisor supervisor(listener_fd, config);
+  bool first_notification = true;
   while (true) {
     if (stop && stop->load(std::memory_order_relaxed)) return 0;
     struct pollfd pfd {};
@@ -1248,6 +1676,14 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
       // ENOENT/EINVAL here typically means the last guest process is
       // gone; that is a clean end of session, not a supervisor error.
       return 0;
+    }
+    if (first_notification) {
+      first_notification = false;
+      std::fprintf(stderr,
+                   "[parch-shim] first guest syscall notification: "
+                   "pid=%d nr=%d (%s)\n",
+                   static_cast<int>(req.pid), req.data.nr,
+                   syscall_name(req.data.nr).c_str());
     }
     supervisor.handle(req);
   }

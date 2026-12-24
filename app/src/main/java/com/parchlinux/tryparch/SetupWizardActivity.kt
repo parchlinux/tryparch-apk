@@ -51,6 +51,10 @@ class SetupWizardActivity : AppCompatActivity() {
     private lateinit var phantomStatus: TextView
     private lateinit var rootfsStatus: TextView
     private lateinit var sharedStatus: TextView
+    private lateinit var preflightStatus: TextView
+    private lateinit var preflightOutput: TextView
+    private var preflightLog: String = ""
+    @Volatile private var preflightRunning = false
     private lateinit var urlField: TextInputEditText
     private lateinit var shaField: TextInputEditText
     private lateinit var progress: LinearProgressIndicator
@@ -195,16 +199,66 @@ class SetupWizardActivity : AppCompatActivity() {
                 .also { busyButtons += it })
         })
 
+        // ---- Preflight self-test ----
+        column.addView(card("Self-test (preflight)") { body ->
+            body.addView(text(
+                "Runs the rootfs under parch-shim exactly like the " +
+                    "real session, but with a tiny shell command " +
+                    "instead of Phosh. If this fails, Phosh cannot " +
+                    "start either — copy the output and report it. " +
+                    "Runs automatically when a rootfs is installed.",
+                15f,
+            ))
+            preflightStatus = text("", 15f, topPad = 8)
+            body.addView(preflightStatus)
+            preflightOutput = text("", 12f, topPad = 8).apply {
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextIsSelectable(true)
+            }
+            body.addView(preflightOutput)
+            body.addView(tonalButton("Run self-test") { runPreflight() })
+            body.addView(outlinedButton("Copy self-test output") {
+                if (preflightLog.isEmpty()) {
+                    toast("Run the self-test first")
+                } else {
+                    val clipboard =
+                        getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText("tryparch preflight", preflightLog),
+                    )
+                    toast("Self-test output copied")
+                }
+            })
+        })
+
         // ---- Performance mode ----
         column.addView(card("Performance") { body ->
             body.addView(text(
-                "Rendering is software-only for now. Performance mode " +
-                    "renders Phosh at 75% of panel resolution (56% of " +
-                    "the pixels) and upscales, which is much smoother. " +
-                    "Turn it off for native-resolution sharpness. You " +
-                    "can also switch later from the session notification.",
+                "GPU acceleration renders Phosh on the phone GPU " +
+                    "(Mesa Zink over Venus). If Phosh won't start on " +
+                    "your device, turn it OFF and try again — that " +
+                    "forces software (Pixman) rendering and isolates " +
+                    "GPU-driver problems. Performance mode renders at " +
+                    "75% of panel resolution (56% of the pixels) and " +
+                    "upscales; turn it off for native sharpness.",
                 15f,
             ))
+            body.addView(SwitchMaterial(this).apply {
+                text = "GPU acceleration (Venus/Zink)"
+                textSize = 15f
+                isChecked = TryParchSettings.isGpuAcceleration(this@SetupWizardActivity)
+                setPadding(0, dp(12), 0, 0)
+                setOnCheckedChangeListener { _, enabled ->
+                    TryParchSettings.setGpuAcceleration(this@SetupWizardActivity, enabled)
+                    toast(
+                        if (enabled) {
+                            "GPU acceleration on (applies next session start)"
+                        } else {
+                            "Software rendering forced (applies next session start)"
+                        },
+                    )
+                }
+            })
             body.addView(SwitchMaterial(this).apply {
                 text = "Performance mode (75% render resolution)"
                 textSize = 15f
@@ -242,6 +296,7 @@ class SetupWizardActivity : AppCompatActivity() {
         refreshPhantomStatus()
         refreshRootfsStatus()
         refreshSharedStatus()
+        if (RootfsManager.isInstalled(this)) runPreflight()
     }
 
     // ------------------------------------------------------------------
@@ -419,7 +474,8 @@ class SetupWizardActivity : AppCompatActivity() {
             runOnUiThread {
                 setBusy(false)
                 refreshRootfsStatus()
-                toast("Rootfs installed — ready to launch")
+                toast("Rootfs installed — running self-test")
+                runPreflight()
             }
         } catch (e: Exception) {
             runOnUiThread {
@@ -510,6 +566,87 @@ class SetupWizardActivity : AppCompatActivity() {
         } else {
             "Optional: pick an Android folder to share with the Parch " +
                 "session as ~/Shared."
+        }
+    }
+
+    /**
+     * Preflight: spawn parch-shim with the exact session arguments
+     * but a shell one-liner instead of parch-session-init. Isolates
+     * seccomp/exec/rootfs failures from Phosh/GPU failures.
+     */
+    private fun runPreflight() {
+        if (preflightRunning) return
+        if (!RootfsManager.isInstalled(this)) {
+            preflightStatus.text = "Install the rootfs first (step 3)."
+            return
+        }
+        preflightRunning = true
+        preflightStatus.text = "Running self-test… (up to 15s)"
+        preflightOutput.text = ""
+        thread(name = "tryparch-preflight") {
+            val started = System.currentTimeMillis()
+            var output = ""
+            var exitCode: Int? = null
+            var timedOut = false
+            try {
+                val runtimeDir = RootfsManager.ensureRuntimeDir(this)
+                val sharedDir = SharedFolderManager.sharedDir(this)
+                val process = ProcessBuilder(
+                    RootfsManager.shimPath(this),
+                    "--rootfs", RootfsManager.rootfsDir(this).absolutePath,
+                    "--runtime-dir", runtimeDir.absolutePath,
+                    "--shared-dir", sharedDir.absolutePath,
+                    "--preload", "/usr/lib/parch/libparch_exec_preload.so",
+                    "--verbose",
+                    "--",
+                    "/bin/sh", "-c",
+                    "echo TRYPARCH_PREFLIGHT_OK; id; uname -a; " +
+                        "ls -ld /home/parch /run/user/1000; " +
+                        "command -v phoc; ls -l /usr/lib/phosh/phosh; " +
+                        "cat /etc/os-release | head -3",
+                ).redirectErrorStream(true).start()
+                val reader = thread(name = "tryparch-preflight-io") {
+                    output = process.inputStream.bufferedReader().readText()
+                }
+                if (process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)) {
+                    exitCode = process.exitValue()
+                } else {
+                    timedOut = true
+                    process.destroyForcibly()
+                    process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                reader.join(2000)
+            } catch (e: Exception) {
+                output += "\n[preflight spawn failed: ${e.javaClass.simpleName}: ${e.message}]"
+            }
+            val elapsed = (System.currentTimeMillis() - started) / 1000.0
+            val passed = exitCode == 0 && output.contains("TRYPARCH_PREFLIGHT_OK")
+            val header = buildString {
+                appendLine("tryparch preflight: " +
+                    if (passed) "PASS" else "FAIL")
+                appendLine("exit=${exitCode ?: "none"} timedOut=$timedOut " +
+                    "elapsed=${"%.1f".format(elapsed)}s")
+                appendLine(DeviceProbe.run(this@SetupWizardActivity).summary())
+                appendLine("--- shim output ---")
+            }
+            preflightLog = header + output
+            runOnUiThread {
+                preflightRunning = false
+                preflightStatus.text = when {
+                    passed ->
+                        "✓ Self-test passed in ${"%.1f".format(elapsed)}s — " +
+                            "shim, seccomp and rootfs work. If Phosh still " +
+                            "won't start, try turning GPU acceleration off."
+                    timedOut ->
+                        "✗ Self-test timed out after 15s — the shim or " +
+                            "guest shell hung. Copy the output and report it."
+                    else ->
+                        "✗ Self-test failed (exit ${exitCode ?: "?"}). " +
+                            "Phosh cannot start until this passes; copy " +
+                            "the output and report it."
+                }
+                preflightOutput.text = output.takeLast(6000)
+            }
         }
     }
 

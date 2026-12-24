@@ -19,11 +19,17 @@
 //
 // Forks a guest child that installs the seccomp filter, hands the
 // listener fd to the parent over a socketpair (SCM_RIGHTS), waits for
-// the parent's supervisor thread to be running, then execs the planned
+// the parent's supervisor to be running, then execs the planned
 // host invocation (rootfs ld-linux + guest binary; see elf_exec.h).
-// The parent services notifications, forwards termination signals to
-// the child, and exits with the child's status (128+signal when the
-// child is killed).
+// The parent services notifications on its main thread, forwards
+// termination signals to the child, and exits with the child's
+// status (128+signal when the child is killed).  No supervisor
+// thread: glibc pthread_create issues clone3 with all signals
+// blocked, and a seccomp-trapped syscall with SIGSYS blocked kills
+// the process before any handler can convert it to ENOSYS -- the
+// supervisor must not depend on thread creation surviving an outer
+// seccomp filter.  The supervisor also stays the guest's ancestor,
+// which /proc/<pid>/mem access requires under yama ptrace_scope=1.
 //
 // Environment given to the guest:
 //   PARCH_ROOTFS   host path of the rootfs (the preload interposer
@@ -51,7 +57,6 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -61,14 +66,22 @@ extern char** environ;
 #include "parch/elf_exec.h"
 #include "parch/notif_loop.h"
 #include "parch/path_resolver.h"
+#include "parch/sigsys_guard.h"
 
 namespace {
 
 std::atomic<pid_t> g_child_pid{0};
+std::atomic<bool> g_child_exited{false};
 
 void forward_signal(int sig) {
   const pid_t child = g_child_pid.load(std::memory_order_relaxed);
   if (child > 0) ::kill(child, sig);
+}
+
+void note_child_exited(int /*sig*/) {
+  // Flag only: main reaps the child after the supervisor loop stops,
+  // so the exit status is preserved.
+  g_child_exited.store(true, std::memory_order_relaxed);
 }
 
 std::string dirname_of(const std::string& path) {
@@ -138,6 +151,17 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Before anything else: on Android this process inherits the
+  // zygote seccomp allowlist, which TRAPs (SIGSYS) syscalls the
+  // supervisor needs (process_vm_*, pidfd_*).  The guard converts
+  // traps to -ENOSYS so the supervisor survives and its fallbacks
+  // engage, instead of dying and leaving the guest blocked in a
+  // user notification forever.  Installed before fork so the
+  // supervisor thread inherits it; the guest child loses it across
+  // execve (caught handlers reset) and the exec preload constructor
+  // reinstalls it guest-side.
+  parch::shim::install_sigsys_guard();
+
   std::string rootfs;
   std::string runtime_dir_arg;
   std::string runtime_guest_dir = "/run/user/1000";
@@ -258,6 +282,14 @@ int main(int argc, char** argv) {
     return {};
   };
   set_env("PARCH_ROOTFS", rootfs);
+  // Guest glibc registers an rseq area during early TLS setup, before
+  // the exec preload constructor can install the SIGSYS guard; if the
+  // outer (Android zygote) seccomp filter traps rseq, the guest dies
+  // before any handler exists.  Disabling rseq costs a little
+  // scalability in glibc internals and removes that failure mode.
+  // Only a default: an explicit GLIBC_TUNABLES from the caller wins.
+  if (get_env("GLIBC_TUNABLES").empty())
+    set_env("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
   // The guest runtime dir spelling must never come from the host
   // environment: on a host where $XDG_RUNTIME_DIR is e.g.
   // /run/user/1001 (CI runner uid), inheriting it would map that
@@ -380,8 +412,15 @@ int main(int argc, char** argv) {
     struct sigaction sa {};
     sa.sa_handler = forward_signal;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;  // no SA_RESTART: waitpid must wake up
+    sa.sa_flags = 0;  // no SA_RESTART: poll must wake up
     ::sigaction(sig, &sa, nullptr);
+  }
+  {
+    struct sigaction sa {};
+    sa.sa_handler = note_child_exited;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;  // interrupt the supervisor poll promptly
+    ::sigaction(SIGCHLD, &sa, nullptr);
   }
 
   const int listener = recv_fd(sockpair[0]);
@@ -403,25 +442,29 @@ int main(int argc, char** argv) {
   config.shared_dir = shared_dir;
   config.initial_exec_pid = child;
 
-  std::atomic<bool> stop{false};
-  std::thread supervisor([&] {
-    parch::shim::run_notif_loop(listener, config, &stop);
-  });
-
   const char ack = 'R';
   const ssize_t ack_written = ::write(sockpair[0], &ack, 1);
   (void)ack_written;
   ::close(sockpair[0]);
 
-  int status = 0;
-  pid_t waited;
-  do {
-    waited = ::waitpid(child, &status, 0);
-  } while (waited < 0 && errno == EINTR);
-
-  stop.store(true);
-  supervisor.join();
+  // Supervisor on the main thread (see header comment).  The loop
+  // stops when the guest child exits (SIGCHLD flag, checked on every
+  // poll timeout and after EINTR) or the listener reports the last
+  // guest process gone.
+  parch::shim::run_notif_loop(listener, config, &g_child_exited);
   ::close(listener);
+
+  int status = 0;
+  pid_t waited = ::waitpid(child, &status, WNOHANG);
+  if (waited == 0) {
+    // Loop ended while the child is still alive (listener error):
+    // without a supervisor the guest cannot make progress, so end it
+    // rather than hang.
+    ::kill(child, SIGTERM);
+    do {
+      waited = ::waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+  }
 
   if (waited < 0) {
     std::perror("parch-shim: waitpid");

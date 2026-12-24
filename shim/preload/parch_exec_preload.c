@@ -39,6 +39,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -49,11 +50,139 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 extern char **environ;
 
 #define MAX_SHEBANG_DEPTH 4
+
+/* ------------------------------------------------------------------ */
+/* SIGSYS safety net (Android zygote seccomp)                          */
+/*                                                                     */
+/* The guest inherits Android's zygote seccomp allowlist, which        */
+/* SECCOMP_RET_TRAPs syscalls bionic does not expose (clone3,          */
+/* openat2, faccessat2, close_range, ...).  TRAP outranks the          */
+/* supervisor's USER_NOTIF, so those calls never reach parch-shim;     */
+/* without a handler the guest dies with SIGSYS.  Converting the       */
+/* trap to -ENOSYS engages the fallback every libc already has        */
+/* (clone3 -> clone, openat2 -> openat, faccessat2 -> faccessat).      */
+/*                                                                     */
+/* Per the kernel seccomp documentation, on SECCOMP_RET_TRAP the       */
+/* program counter is already past the syscall instruction, so the    */
+/* handler only fakes the return register (aarch64 x0, x86_64 rax).    */
+/*                                                                     */
+/* Installed from the constructor below -- the earliest point guest    */
+/* code controls.  Syscalls glibc's loader issues before that          */
+/* (rseq, set_robust_list during TLS setup) cannot be covered this     */
+/* way; the launcher disables rseq via GLIBC_TUNABLES, and the rest    */
+/* depends on the device allowlist.  A SIGSYS that is not a seccomp    */
+/* trap is chained to the previous disposition.                        */
+
+#ifndef SYS_SECCOMP
+#define SYS_SECCOMP 1
+#endif
+
+static struct sigaction parch_prev_sigsys;
+static volatile sig_atomic_t parch_prev_sigsys_valid;
+static volatile sig_atomic_t parch_sigsys_log_enabled;
+/* One bit per syscall number already logged in this process. */
+static volatile sig_atomic_t parch_sigsys_logged[1024 / 32];
+
+static void parch_sigsys_log(int nr) {
+  char buf[128];
+  size_t len = 0;
+  const char *prefix = "[parch-preload] SIGSYS seccomp trap: syscall ";
+  while (*prefix && len < sizeof(buf) - 1) buf[len++] = *prefix++;
+  char digits[16];
+  int ndigits = 0;
+  int value = nr;
+  if (value == 0) digits[ndigits++] = '0';
+  while (value > 0 && ndigits < (int)sizeof(digits)) {
+    digits[ndigits++] = (char)('0' + value % 10);
+    value /= 10;
+  }
+  while (ndigits > 0 && len < sizeof(buf) - 1) buf[len++] = digits[--ndigits];
+  const char *suffix = " blocked by outer seccomp filter -> ENOSYS\n";
+  while (*suffix && len < sizeof(buf) - 1) buf[len++] = *suffix++;
+  ssize_t ignored = write(STDERR_FILENO, buf, len);
+  (void)ignored;
+}
+
+static void parch_sigsys_handler(int sig, siginfo_t *info, void *context) {
+  int saved_errno = errno;
+  if (info && info->si_code == SYS_SECCOMP) {
+    int nr = info->si_syscall;
+    if (parch_sigsys_log_enabled && nr >= 0 && nr < 1024) {
+      volatile sig_atomic_t *word = &parch_sigsys_logged[nr / 32];
+      sig_atomic_t bit = (sig_atomic_t)(1u << (nr % 32));
+      if (!(*word & bit)) {
+        *word |= bit;
+        parch_sigsys_log(nr);
+      }
+    }
+    ucontext_t *uc = context;
+#if defined(__aarch64__)
+    uc->uc_mcontext.regs[0] =
+        (unsigned long long)(-(long long)ENOSYS);
+#elif defined(__x86_64__)
+    uc->uc_mcontext.gregs[REG_RAX] = -(long long)ENOSYS;
+#else
+#error "parch preload supports aarch64 (Android guest) and x86_64 (host tests)"
+#endif
+    errno = saved_errno;
+    return;
+  }
+  if (parch_prev_sigsys_valid &&
+      (parch_prev_sigsys.sa_flags & SA_SIGINFO) &&
+      parch_prev_sigsys.sa_sigaction) {
+    parch_prev_sigsys.sa_sigaction(sig, info, context);
+    errno = saved_errno;
+    return;
+  }
+  if (parch_prev_sigsys_valid && parch_prev_sigsys.sa_handler &&
+      parch_prev_sigsys.sa_handler != SIG_DFL &&
+      parch_prev_sigsys.sa_handler != SIG_IGN) {
+    parch_prev_sigsys.sa_handler(sig);
+    errno = saved_errno;
+    return;
+  }
+  if (parch_prev_sigsys_valid && parch_prev_sigsys.sa_handler == SIG_IGN) {
+    errno = saved_errno;
+    return;
+  }
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_handler = SIG_DFL;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSYS, &action, NULL);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGSYS);
+  sigprocmask(SIG_UNBLOCK, &set, NULL);
+  raise(SIGSYS);
+  errno = saved_errno;
+}
+
+static void parch_install_sigsys_guard(void) {
+  /* Log only inside a parch session; a stray LD_PRELOAD elsewhere
+   * should stay silent (the handler itself is harmless either way). */
+  const char *rootfs = getenv("PARCH_ROOTFS");
+  parch_sigsys_log_enabled = (rootfs && rootfs[0] == '/') ? 1 : 0;
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_sigaction = parch_sigsys_handler;
+  sigemptyset(&action.sa_mask);
+  action.sa_flags = SA_SIGINFO | SA_RESTART;
+  struct sigaction previous;
+  if (sigaction(SIGSYS, &action, &previous) != 0) return;
+  bool was_ours = (previous.sa_flags & SA_SIGINFO) &&
+                  previous.sa_sigaction == parch_sigsys_handler;
+  if (!was_ours) {
+    parch_prev_sigsys = previous;
+    parch_prev_sigsys_valid = 1;
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* small string-vector helper                                          */
@@ -574,7 +703,11 @@ static posix_spawn_fn real_posix_spawn_fn(void) {
   return fn;
 }
 
-__attribute__((constructor)) static void parch_preload_init(void) {
+/* Earliest user constructor priority: the SIGSYS guard should be in
+ * place before any other preload/library constructor issues a
+ * syscall Android might trap. */
+__attribute__((constructor(101))) static void parch_preload_init(void) {
+  parch_install_sigsys_guard();
   /* The marker that let this image exec must not leak to children:
    * every later exec goes through the interposers again and re-adds
    * it for that call only. */

@@ -20,6 +20,7 @@ add_library(parch_shim_core STATIC
   src/elf_exec.cpp
   src/bpf_filter.cpp
   src/notif_loop.cpp
+  src/sigsys_guard.cpp
 )
 target_include_directories(parch_shim_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include

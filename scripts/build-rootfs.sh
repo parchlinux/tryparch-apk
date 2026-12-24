@@ -81,6 +81,13 @@ REPO_PACKAGES=(
     noto-fonts ttf-dejavu adwaita-fonts
     lsb-release opendesktop-fonts ttf-baekmuk
     sudo xdg-user-dirs gvfs glib-networking
+    # Compatibility + diagnostics (all verified in Arch ARM repos):
+    # icon themes/mime/desktop caches Phosh expects, CA certs for
+    # epiphany/pacman HTTPS, strace + mesa/vulkan info for on-device
+    # "session won't start" reports.
+    adwaita-icon-theme hicolor-icon-theme shared-mime-info
+    desktop-file-utils ca-certificates
+    strace mesa-utils vulkan-tools file less procps-ng
 )
 
 # Bare-metal leftovers from the base tarball: Android's kernel drives
@@ -266,7 +273,8 @@ printf '%%wheel ALL=(ALL:ALL) ALL\n' > "$ROOTFS/etc/sudoers.d/wheel"
 chmod 0440 "$ROOTFS/etc/sudoers.d/wheel"
 echo parch > "$ROOTFS/etc/hostname"
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "$ROOTFS/etc/locale.gen" || true
-chroot_run /usr/bin/locale-gen || true
+# C.UTF-8 is built into glibc; generate en_US.UTF-8 explicitly too.
+chroot_run /usr/bin/locale-gen en_US.UTF-8 || chroot_run /usr/bin/locale-gen || true
 echo 'LANG=en_US.UTF-8' > "$ROOTFS/etc/locale.conf"
 ln -sf /usr/share/zoneinfo/UTC "$ROOTFS/etc/localtime"
 
@@ -293,9 +301,28 @@ chmod 0755 "$ROOTFS/usr/lib/parch/libparch_exec_preload.so"
 if command -v file >/dev/null 2>&1; then
     file "$ROOTFS/usr/lib/parch/libparch_exec_preload.so" | grep -q aarch64
 fi
-mkdir -p "$ROOTFS/home/parch/Shared"
+mkdir -p "$ROOTFS/home/parch/Shared" \
+    "$ROOTFS/home/parch/.cache" "$ROOTFS/home/parch/.config" \
+    "$ROOTFS/home/parch/.local/share" "$ROOTFS/home/parch/.local/state"
 chown -R 1000:1000 "$ROOTFS/home/parch"
+
+echo "==> Baking first-boot caches (schemas/icons/mime/fonts/ldconfig)"
+# Without these, first Phosh start pays cache generation inside the
+# shim (slow, and failures look like a hung black screen). All
+# best-effort: a missing tool must not fail the image build.
+chroot_run /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas || true
+for theme in hicolor Adwaita; do
+    if [ -d "$ROOTFS/usr/share/icons/$theme" ]; then
+        chroot_run /usr/bin/gtk-update-icon-cache -q -t -f \
+            "/usr/share/icons/$theme" || true
+    fi
+done
+chroot_run /usr/bin/update-mime-database /usr/share/mime || true
+chroot_run /usr/bin/update-desktop-database /usr/share/applications || true
 chroot_run /usr/bin/fc-cache -f >/dev/null 2>&1 || true
+chroot_run /usr/bin/ldconfig || true
+# CA trust store for epiphany / HTTPS pacman mirrors.
+chroot_run /usr/bin/update-ca-trust || true
 
 echo "==> Verifying image contents"
 pacman_guest -Q phosh phoc squeekboard \
@@ -313,19 +340,37 @@ test -e "$ROOTFS/usr/lib/parch/libparch_exec_preload.so"
 grep -q '^NAME="Parch Linux"' "$ROOTFS/etc/os-release"
 grep -q '^root:\$' "$ROOTFS/etc/shadow"
 grep -q '^parch:\$' "$ROOTFS/etc/shadow"
+test -f "$ROOTFS/usr/share/glib-2.0/schemas/gschemas.compiled"
+pacman_guest -Q strace mesa-utils vulkan-tools shared-mime-info \
+    desktop-file-utils adwaita-icon-theme hicolor-icon-theme \
+    ca-certificates >/dev/null
 pacman_guest -Q > "$OUTPUT.packages.txt"
 
 echo "==> Cleaning caches/logs and unmounting"
 pacman_guest -Scc >/dev/null 2>&1 || true
 rm -rf "${ROOTFS:?}"/var/cache/pacman/pkg/* \
     "$ROOTFS"/var/log/* "$ROOTFS"/tmp/* \
-    "$ROOTFS/root/.cache" "$ROOTFS/home/parch/.cache" \
+    "$ROOTFS/root/.cache" "$ROOTFS"/home/parch/.cache/* \
     "$ROOTFS/usr/bin/qemu-aarch64-static"
-# Fresh machine-id / DNS on first boot. Guest shares Android's network
-# namespace but not its resolver, so ship public DNS instead of a
-# systemd-resolved stub symlink.
-: > "$ROOTFS/etc/machine-id"
-rm -f "$ROOTFS/var/lib/dbus/machine-id"
+# Machine-id: no systemd PID 1 in the guest to generate one, and
+# dbus/GNOME misbehave without it. Bake a uuid into both locations
+# (session-init regenerates if ever empty); per-device uniqueness is
+# not required for a single-user sandbox rootfs. Guest shares
+# Android's network namespace but not its resolver, so ship public
+# DNS instead of a systemd-resolved stub symlink.
+mkdir -p "$ROOTFS/var/lib/dbus"
+if command -v dbus-uuidgen >/dev/null 2>&1; then
+    dbus-uuidgen > "$ROOTFS/etc/machine-id" || true
+fi
+if [ ! -s "$ROOTFS/etc/machine-id" ]; then
+    # Fallback: 32 hex chars from the kernel RNG.
+    head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' \
+        > "$ROOTFS/etc/machine-id" || true
+    echo >> "$ROOTFS/etc/machine-id"
+fi
+cp "$ROOTFS/etc/machine-id" "$ROOTFS/var/lib/dbus/machine-id"
+test -s "$ROOTFS/etc/machine-id"
+test -s "$ROOTFS/var/lib/dbus/machine-id"
 printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$ROOTFS/etc/resolv.conf"
 cleanup
 MOUNTS=()

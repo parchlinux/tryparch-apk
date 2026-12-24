@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# parch-audio-forwarder: guest half of the PipeWire -> AAudio bridge.
+# Installed in the rootfs as /usr/local/bin/parch-audio-forwarder and
+# started by parch-session-init.  Captures the monitor of the virtual
+# PipeWire sink "tryparch" (see pipewire-tryparch.conf) as 48 kHz
+# stereo s16le PCM and streams it to the APK's AAudio bridge socket.
+set -u
+
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/1000}"
+socket="${runtime_dir}/audio.sock"
+
+# Wait for PipeWire and the host bridge socket, then forward.
+# Restart on failure so audio recovers if PipeWire restarts.
+while true; do
+    if command -v pw-record >/dev/null 2>&1 && \
+       command -v socat >/dev/null 2>&1 && [ -S "${socket}" ]; then
+        pw-record --raw --rate 48000 --channels 2 --format s16 \
+            --latency 20ms --target tryparch.monitor - 2>/dev/null | \
+            socat - "UNIX-CONNECT:${socket}" 2>/dev/null || true
+    fi
+    sleep 2
+done

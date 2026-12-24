@@ -14,7 +14,14 @@
 #   parch-session-init --check   print environment + tool availability
 #                                (used by tests; exits 1 if phoc/phosh
 #                                are missing)
-set -eu
+# Deliberately NOT set -e: a failing mkdir/chmod/gsettings/cache step
+# must warn and continue, never kill the session silently (that was a
+# black-screen cause). Only phoc itself is fatal, and its exit code
+# is echoed before this script exits with it.
+set -u
+
+parch_warn() { echo "parch-session-init: WARNING $*" >&2; }
+parch_log() { echo "parch-session-init: $*" >&2; }
 
 export HOME="${HOME:-/home/parch}"
 export USER="${USER:-parch}"
@@ -35,6 +42,12 @@ export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-host}"
 export WLR_BACKENDS="wayland"
 export WLR_NO_HARDWARE_CURSORS="1"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}"
+export LANG="${LANG:-en_US.UTF-8}"
 
 # Arch/Parch packaging puts the shell at /usr/lib/phosh/phosh with only
 # phosh-session in PATH; other builds install phosh directly.
@@ -49,11 +62,31 @@ else
 fi
 export PHOSH_CMD="${parch_phosh}"
 
+# Renderer choice from the APK setup wizard: TryParchService writes
+# $TRYPARCH_RUNTIME_DIR/renderer-mode ("gpu" default, or "software"
+# when the user turned GPU acceleration off). "software" skips Venus
+# even if venus.sock exists (JNI still runs the Venus host; the guest
+# ignores it) — the escape hatch for devices whose Vulkan driver
+# makes phoc die through Zink.
+parch_renderer_mode="gpu"
+for parch_mode_file in "${TRYPARCH_RUNTIME_DIR:-}/renderer-mode" \
+    "${XDG_RUNTIME_DIR}/renderer-mode"; do
+    if [ -n "${parch_mode_file}" ] && [ -f "${parch_mode_file}" ]; then
+        parch_renderer_mode="$(cat "${parch_mode_file}" 2>/dev/null || echo gpu)"
+        break
+    fi
+done
+case "${parch_renderer_mode}" in
+    software) parch_log "renderer-mode=software (user-selected); skipping Venus" ;;
+    *) parch_renderer_mode="gpu" ;;
+esac
+
 # GPU: Mesa Venus (Zink over the host gpu-host proxy) when its socket is
-# present, clean Pixman/software fallback otherwise. Venus is the v0.2
-# milestone; v0.1 always takes the fallback path on Android.
-if [ -S "${XDG_RUNTIME_DIR}/venus.sock" ] || \
-   { [ -n "${TRYPARCH_RUNTIME_DIR:-}" ] && [ -S "${TRYPARCH_RUNTIME_DIR}/venus.sock" ]; }; then
+# present and renderer-mode allows it, clean Pixman/software fallback
+# otherwise.
+if [ "${parch_renderer_mode}" = "gpu" ] && \
+   { [ -S "${XDG_RUNTIME_DIR}/venus.sock" ] || \
+   { [ -n "${TRYPARCH_RUNTIME_DIR:-}" ] && [ -S "${TRYPARCH_RUNTIME_DIR}/venus.sock" ]; }; }; then
     # GPU mode: Zink (OpenGL-on-Vulkan) over Venus to the host GPU.
     # Software-rendering flags must never leak into this branch.
     unset LIBGL_ALWAYS_SOFTWARE
@@ -97,8 +130,11 @@ else
     export WLR_RENDERER="pixman"
     export LIBGL_ALWAYS_SOFTWARE="1"
     parch_gpu="pixman (software)"
-    echo "parch-session-init: WARNING no venus.sock at" \
-        "${XDG_RUNTIME_DIR}/venus.sock; software rendering" >&2
+    if [ "${parch_renderer_mode}" = "software" ]; then
+        parch_log "software rendering (renderer-mode=software)"
+    else
+        parch_warn "no venus.sock at ${XDG_RUNTIME_DIR}/venus.sock; software rendering"
+    fi
 fi
 
 if [ "${1:-}" = "--check" ]; then
@@ -138,9 +174,43 @@ if [ "${1:-}" = "--check" ]; then
     exit "${status}"
 fi
 
-mkdir -p "${XDG_RUNTIME_DIR}"
-chmod 700 "${XDG_RUNTIME_DIR}" || true
-mkdir -p "${HOME}" 2>/dev/null || true
+mkdir -p "${XDG_RUNTIME_DIR}" 2>/dev/null || parch_warn "cannot create ${XDG_RUNTIME_DIR}"
+chmod 700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
+for parch_dir in "${HOME}" "${HOME}/.cache" "${HOME}/.config" \
+    "${HOME}/.local/share" "${HOME}/.local/state" \
+    "${HOME}/Desktop" "${HOME}/Documents" "${HOME}/Downloads" \
+    "${HOME}/Pictures" "${HOME}/Shared"; do
+    mkdir -p "${parch_dir}" 2>/dev/null || parch_warn "cannot create ${parch_dir}"
+done
+if command -v xdg-user-dirs-update >/dev/null 2>&1; then
+    xdg-user-dirs-update 2>/dev/null || parch_warn "xdg-user-dirs-update failed"
+fi
+# dbus/GNOME want a machine-id; the image ships it empty (first-boot
+# convention) and there is no systemd to generate it. Generate once,
+# persist in the rootfs; failures are non-fatal.
+if [ ! -s /etc/machine-id ]; then
+    if command -v dbus-uuidgen >/dev/null 2>&1; then
+        dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null ||
+            parch_warn "dbus-uuidgen --ensure=/etc/machine-id failed"
+    fi
+fi
+if [ ! -s /var/lib/dbus/machine-id ] && [ -s /etc/machine-id ]; then
+    mkdir -p /var/lib/dbus 2>/dev/null || true
+    cp /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null ||
+        parch_warn "cannot copy machine-id to /var/lib/dbus"
+fi
+# First-boot caches if the image build did not bake them (or the
+# rootfs was updated in-guest): schemas/icons/mime/fonts. Best-effort.
+if [ ! -f /usr/share/glib-2.0/schemas/gschemas.compiled ] &&
+   command -v glib-compile-schemas >/dev/null 2>&1; then
+    glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null ||
+        parch_warn "glib-compile-schemas failed"
+fi
+if [ ! -f /usr/share/mime/mime.cache ] &&
+   command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime 2>/dev/null ||
+        parch_warn "update-mime-database failed"
+fi
 
 if [ ! -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
     echo "parch-session-init: warning: no Wayland host socket at" \
@@ -160,7 +230,8 @@ if [ -n "${TRYPARCH_WIDTH:-}" ] && [ -n "${TRYPARCH_HEIGHT:-}" ]; then
         echo "[output:WL-1]"
         echo "mode = ${TRYPARCH_WIDTH}x${TRYPARCH_HEIGHT}"
         echo "scale = ${TRYPARCH_SCALE:-1}"
-    } > "${parch_phoc_config}"
+    } > "${parch_phoc_config}" 2>/dev/null ||
+        parch_warn "cannot write ${parch_phoc_config}"
 elif [ -f /etc/phosh/phoc.ini ]; then
     parch_phoc_config="/etc/phosh/phoc.ini"
 elif [ -f /usr/share/phosh/phoc.ini ]; then
@@ -168,15 +239,25 @@ elif [ -f /usr/share/phosh/phoc.ini ]; then
 fi
 export PARCH_PHOC_CONFIG="${parch_phoc_config}"
 
-echo "parch-session-init: starting phoc + phosh (gpu=${parch_gpu}," \
-    "display=${WAYLAND_DISPLAY})" >&2
+parch_log "uid=$(id -u 2>/dev/null || echo '?') gid=$(id -g 2>/dev/null || echo '?') home=${HOME}"
+# shellcheck disable=SC2012 # diagnostic listing only
+parch_log "runtime dir ${XDG_RUNTIME_DIR}: $(ls "${XDG_RUNTIME_DIR}" 2>/dev/null | tr '\n' ' ')"
+if [ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+    parch_log "wayland host socket present: ${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
+else
+    parch_warn "wayland host socket ABSENT: ${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
+fi
+parch_log "renderer=${parch_gpu} mode=${parch_renderer_mode} WLR_RENDERER=${WLR_RENDERER:-?}"
+parch_log "phoc=$(command -v phoc 2>/dev/null || echo MISSING) phosh=${parch_phosh}"
+parch_log "geometry=${TRYPARCH_WIDTH:-?}x${TRYPARCH_HEIGHT:-?} scale=${TRYPARCH_SCALE:-?} config=${parch_phoc_config:-none}"
+parch_log "starting phoc + phosh (gpu=${parch_gpu}, display=${WAYLAND_DISPLAY})"
 
 # Private session bus, audio bridge daemons when present, then phoc.
 # squeekboard is D-Bus-activated by phosh as the on-screen keyboard;
 # enabling the a11y screen-keyboard setting makes that reliable.
 if command -v dbus-run-session >/dev/null 2>&1; then
     # shellcheck disable=SC2016 # $PHOC_CMD etc. expand in the inner sh
-    exec dbus-run-session -- sh -c '
+    dbus-run-session -- sh -c '
         if command -v gsettings >/dev/null 2>&1; then
             gsettings set org.gnome.desktop.a11y.applications \
                 screen-keyboard-enabled true 2>/dev/null || true
@@ -197,16 +278,23 @@ if command -v dbus-run-session >/dev/null 2>&1; then
             /usr/local/bin/parch-audio-forwarder &
         fi
         if [ -n "${PARCH_PHOC_CONFIG}" ]; then
-            exec phoc -C "${PARCH_PHOC_CONFIG}" -E "${PHOSH_CMD}"
+            phoc -C "${PARCH_PHOC_CONFIG}" -E "${PHOSH_CMD}"
         else
-            exec phoc -E "${PHOSH_CMD}"
+            phoc -E "${PHOSH_CMD}"
         fi
+        parch_status=$?
+        echo "parch-session-init: phoc exited with status ${parch_status}" >&2
+        exit "${parch_status}"
     '
+    parch_status=$?
 else
-    echo "parch-session-init: dbus-run-session missing, starting phoc directly" >&2
+    parch_warn "dbus-run-session missing, starting phoc directly"
     if [ -n "${parch_phoc_config}" ]; then
-        exec phoc -C "${parch_phoc_config}" -E "${parch_phosh}"
+        phoc -C "${parch_phoc_config}" -E "${parch_phosh}"
     else
-        exec phoc -E "${parch_phosh}"
+        phoc -E "${parch_phosh}"
     fi
+    parch_status=$?
 fi
+parch_log "session exited with status ${parch_status}"
+exit "${parch_status}"

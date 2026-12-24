@@ -123,7 +123,9 @@ out="$(run_guest /bin/sh -c 'stat -c %s /etc/parch-marker; readlink /etc/marker-
 check "statx/newfstatat size" "9" "$out"
 check "readlink returns guest target verbatim" "/etc/parch-marker" "$out"
 
-out="$(run_guest /bin/sh -c 'readlink /proc/self/exe' 2>&1)"
+# Supervisor/preload log lines share stderr with the guest; strip them
+# before judging what the guest itself printed.
+out="$(run_guest /bin/sh -c 'readlink /proc/self/exe' 2>&1 | grep -v '^\[parch-')"
 case "$out" in
     *"$ROOTFS"*) echo "FAIL: /proc/self/exe leaks host rootfs path: $out"; FAIL=$((FAIL + 1)) ;;
     /*) echo "PASS: /proc/self/exe in guest spelling ($out)"; PASS=$((PASS + 1)) ;;
@@ -266,6 +268,247 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -rf "$SHARED_DIR"
+
+# --- Android zygote-seccomp simulation --------------------------------
+# Android app processes inherit a seccomp allowlist that TRAPs
+# (SIGSYS) syscalls bionic does not expose -- process_vm_readv/writev
+# and pidfd_open/pidfd_getfd in the supervisor, openat2/faccessat2/
+# close_range in the guest.  (clone3 is deliberately not trapped:
+# bionic's SECCOMP_ALLOWLIST_COMMON.TXT allowlists it, and glibc
+# pthread_create issues it with SIGSYS blocked, which no handler can
+# convert -- trapping it here would simulate a filter Android does
+# not ship.)  TRAP outranks the shim's
+# USER_NOTIF, so this wrapper filter (installed around the whole
+# shim, inherited by supervisor and guest alike) reproduces the
+# on-device failure mode: without the SIGSYS guard + /proc/<pid>/mem
+# + SETFD fallbacks, the supervisor dies on its first guest-memory
+# read and the guest hangs in a notification forever.
+if command -v cc >/dev/null 2>&1; then
+    TRAP_SRC="$(mktemp /tmp/parch-trap-wrapper-XXXXXX.c)"
+    cat > "$TRAP_SRC" <<'EOF'
+#define _GNU_SOURCE
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <asm/unistd.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#if defined(__x86_64__)
+#define TRAP_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define TRAP_ARCH AUDIT_ARCH_AARCH64
+#else
+#error unsupported arch
+#endif
+static const int trapped[] = {
+#ifdef __NR_process_vm_readv
+    __NR_process_vm_readv,
+#endif
+#ifdef __NR_process_vm_writev
+    __NR_process_vm_writev,
+#endif
+#ifdef __NR_pidfd_open
+    __NR_pidfd_open,
+#endif
+#ifdef __NR_pidfd_getfd
+    __NR_pidfd_getfd,
+#endif
+#ifdef __NR_openat2
+    __NR_openat2,
+#endif
+#ifdef __NR_faccessat2
+    __NR_faccessat2,
+#endif
+#ifdef __NR_close_range
+    __NR_close_range,
+#endif
+};
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    struct sock_filter filter[64];
+    int n = 0;
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+        offsetof(struct seccomp_data, arch));
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+        TRAP_ARCH, 1, 0);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+        SECCOMP_RET_KILL_PROCESS);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+        offsetof(struct seccomp_data, nr));
+    for (unsigned i = 0; i < sizeof(trapped) / sizeof(trapped[0]); i++) {
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+            trapped[i], 0, 1);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+            SECCOMP_RET_TRAP);
+    }
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+        SECCOMP_RET_ALLOW);
+    struct sock_fprog prog = { .len = (unsigned short)n, .filter = filter };
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) {
+        perror("trap-wrapper seccomp");
+        return 1;
+    }
+    execvp(argv[1], argv + 1);
+    perror("trap-wrapper exec");
+    return 127;
+}
+EOF
+    HELPER2_SRC="$(mktemp /tmp/parch-seccomp-helper-XXXXXX.c)"
+    cat > "$HELPER2_SRC" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <asm/unistd.h>
+static int expect_enosys(const char *name, long r) {
+    if (r == -1 && errno == ENOSYS) { printf("%s: ENOSYS\n", name); return 0; }
+    printf("%s: r=%ld errno=%d\n", name, r, errno);
+    return 1;
+}
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (strcmp(argv[1], "enosys") == 0) {
+        int bad = 0;
+#ifdef __NR_openat2
+        bad |= expect_enosys("openat2",
+            syscall(__NR_openat2, AT_FDCWD, "/etc/parch-marker", 0, 0));
+#endif
+#ifdef __NR_close_range
+        bad |= expect_enosys("close_range",
+            syscall(__NR_close_range, 100, 101, 0));
+#endif
+#ifdef __NR_faccessat2
+        bad |= expect_enosys("faccessat2",
+            syscall(__NR_faccessat2, AT_FDCWD, "/etc/parch-marker", F_OK, 0));
+#endif
+        if (!bad) printf("enosys-ok\n");
+        return bad;
+    }
+    if (strcmp(argv[1], "inotify") == 0) {
+        int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (fd < 0) { perror("inotify_init1"); return 1; }
+        int wd1 = inotify_add_watch(fd, "/tmp", IN_CREATE);
+        int wd2 = inotify_add_watch(fd, "/etc", IN_ATTRIB);
+        printf("wd1=%d wd2=%d\n", wd1, wd2);
+        if (wd1 < 0 || wd2 < 0) { perror("inotify_add_watch"); return 1; }
+        int out = open("/tmp/inotify-test-file", O_CREAT | O_WRONLY, 0644);
+        if (out < 0) { perror("open"); return 1; }
+        close(out);
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        if (poll(&pfd, 1, 5000) <= 0) { printf("inotify: no event\n"); return 1; }
+        char buf[4096];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) { perror("read inotify"); return 1; }
+        printf("inotify-ok\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "dgram-server") == 0 ||
+        strcmp(argv[1], "dgram-client") == 0) {
+        int server = strcmp(argv[1], "dgram-server") == 0;
+        int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        struct sockaddr_un addr = {0};
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path,
+                server ? "/run/user/1000/dgram-server.sock"
+                       : "/run/user/1000/dgram-client.sock",
+                sizeof(addr.sun_path) - 1);
+        unlink(addr.sun_path);
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            perror("dgram bind"); return 1;
+        }
+        if (server) {
+            char buf[64] = {0};
+            ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+            printf("dgram server got: %s\n", n > 0 ? buf : "?");
+            return n > 0 ? 0 : 1;
+        }
+        struct sockaddr_un peer = {0};
+        peer.sun_family = AF_UNIX;
+        strncpy(peer.sun_path, "/run/user/1000/dgram-server.sock",
+                sizeof(peer.sun_path) - 1);
+        if (connect(fd, (struct sockaddr *)&peer, sizeof(peer)) != 0) {
+            perror("dgram connect"); return 1;
+        }
+        if (send(fd, "ping", 4, 0) != 4) { perror("dgram send"); return 1; }
+        printf("dgram client sent ping\n");
+        return 0;
+    }
+    return 2;
+}
+EOF
+    if cc -O2 -o /tmp/parch-trap-wrapper "$TRAP_SRC" 2>/dev/null &&
+       cc -O2 -o /tmp/parch-seccomp-helper "$HELPER2_SRC" 2>/dev/null; then
+        copy_with_libs /tmp/parch-seccomp-helper /usr/bin/seccomp-helper
+        run_trapped() {
+            timeout 30 /tmp/parch-trap-wrapper "$SHIM" \
+                --rootfs "$ROOTFS" -- "$@"
+        }
+        out="$(run_trapped /bin/cat /etc/parch-marker 2>&1)"
+        check "Android-seccomp sim: cat via /proc/pid/mem" "parch-ok" "$out"
+        out="$(run_trapped /bin/sh -c 'cat /etc/parch-marker | cat; exec /bin/true' 2>&1)"
+        status=$?
+        check "Android-seccomp sim: pipeline + exec" "parch-ok" "$out"
+        check_status "Android-seccomp sim: exec status" 0 "$status"
+        out="$(run_trapped /usr/bin/seccomp-helper enosys 2>&1)"
+        check "Android-seccomp sim: guest traps become ENOSYS" "enosys-ok" "$out"
+        check "Android-seccomp sim: SIGSYS trap logged" "SIGSYS seccomp trap" "$out"
+        out="$(run_trapped /usr/bin/seccomp-helper inotify 2>&1)"
+        check "Android-seccomp sim: inotify via SETFD instance" "inotify-ok" "$out"
+
+        TRAP_RUNTIME_DIR="$(mktemp -d /tmp/parch-integration-trap-run-XXXXXX)"
+        run_trapped_runtime() {
+            XDG_RUNTIME_DIR=/run/user/1001 timeout 30 \
+                /tmp/parch-trap-wrapper "$SHIM" --rootfs "$ROOTFS" \
+                --runtime-dir "$TRAP_RUNTIME_DIR" \
+                --preload /usr/lib/parch/libparch_exec_preload.so -- "$@"
+        }
+        if [ -x "$ROOTFS/usr/bin/sock-helper" ]; then
+            run_trapped_runtime /usr/bin/sock-helper bind \
+                > /tmp/parch-trap-sock-server.log 2>&1 &
+            server_pid=$!
+            sleep 1
+            out="$(run_trapped_runtime /usr/bin/sock-helper connect 2>&1)"
+            check "Android-seccomp sim: stream connect via SETFD" \
+                "client sent ping" "$out"
+            wait "$server_pid" 2>/dev/null
+            out="$(cat /tmp/parch-trap-sock-server.log)"
+            check "Android-seccomp sim: stream server via SETFD" \
+                "server got: ping" "$out"
+            check "Android-seccomp sim: SETFD fallback logged" \
+                "SECCOMP_ADDFD_FLAG_SETFD" "$out"
+            rm -f /tmp/parch-trap-sock-server.log
+        fi
+        run_trapped_runtime /usr/bin/seccomp-helper dgram-server \
+            > /tmp/parch-trap-dgram-server.log 2>&1 &
+        server_pid=$!
+        sleep 1
+        out="$(run_trapped_runtime /usr/bin/seccomp-helper dgram-client 2>&1)"
+        check "Android-seccomp sim: bound dgram client connect" \
+            "dgram client sent ping" "$out"
+        wait "$server_pid" 2>/dev/null
+        out="$(cat /tmp/parch-trap-dgram-server.log)"
+        check "Android-seccomp sim: dgram server received" \
+            "dgram server got: ping" "$out"
+        rm -f /tmp/parch-trap-dgram-server.log
+        rm -rf "$TRAP_RUNTIME_DIR"
+    else
+        echo "FAIL: could not build Android-seccomp simulation helpers"
+        FAIL=$((FAIL + 1))
+    fi
+    rm -f "$TRAP_SRC" "$HELPER2_SRC" \
+        /tmp/parch-trap-wrapper /tmp/parch-seccomp-helper
+fi
 
 echo "integration_shim: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

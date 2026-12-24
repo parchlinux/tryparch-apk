@@ -26,8 +26,17 @@
 #     /etc/pipewire/pipewire.conf.d/tryparch.conf, and
 #     libparch_exec_preload.so to
 #     /usr/lib/parch/libparch_exec_preload.so.
-#   * Create user `parch` (uid/gid 1000) with home /home/parch, and the
-#     /run/user/1000 runtime directory skeleton.
+#   * Create user `parch` (uid/gid 1000) with home /home/parch
+#     (incl. .cache/.config/.local/share), and the /run/user/1000
+#     runtime directory skeleton.
+#   * Bake first-boot caches (glib schemas, icon/mime/desktop
+#     caches, fc-cache, ldconfig, CA trust) and a machine-id in
+#     /etc/machine-id + /var/lib/dbus/machine-id: no systemd PID 1
+#     exists in the guest to do it, and generating them on first
+#     Phosh start inside the shim looks like a hung black screen.
+#     parch-session-init also regenerates machine-id/caches if
+#     missing, and honours $TRYPARCH_RUNTIME_DIR/renderer-mode
+#     ("gpu" default; "software" forces Pixman, skipping Venus).
 #   * pacman 7+: uncomment `DisableSandbox` in /etc/pacman.conf. The
 #     Landlock/seccomp download sandbox cannot work inside the
 #     parch-shim sandbox, and the rootfs is mounted at
@@ -83,6 +92,21 @@ include = [
     "ttf-dejavu",
     "adwaita-fonts",
     "sudo",
+    "xdg-user-dirs",
+    "gvfs",
+    "glib-networking",
+    # Compatibility + on-device diagnostics (see build-rootfs.sh).
+    "adwaita-icon-theme",
+    "hicolor-icon-theme",
+    "shared-mime-info",
+    "desktop-file-utils",
+    "ca-certificates",
+    "strace",
+    "mesa-utils",
+    "vulkan-tools",
+    "file",
+    "less",
+    "procps-ng",
 ]
 # noto-fonts-emoji is excluded on purpose: it conflicts with
 # ttf-apple-emoji (see header).

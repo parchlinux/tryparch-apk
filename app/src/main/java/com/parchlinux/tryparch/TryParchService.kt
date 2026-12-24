@@ -124,6 +124,23 @@ class TryParchService : Service() {
             return
         }
 
+        // Renderer choice for the guest: session-init reads
+        // $TRYPARCH_RUNTIME_DIR/renderer-mode and skips Venus/Zink
+        // when it says "software" (JNI still starts the Venus host;
+        // the guest just ignores its socket). Must be written before
+        // the shim spawns the session.
+        TryParchSettings.writeRendererModeFile(this, runtimeDir)
+        syncBundledGuestScripts(rootfsDir)
+        Log.i(
+            TAG,
+            "renderer mode: " +
+                if (TryParchSettings.isGpuAcceleration(this)) {
+                    "gpu (Venus/Zink)"
+                } else {
+                    "software (Pixman, user-selected)"
+                },
+        )
+
         acquireWakeLock()
         // Native side: binds the Wayland host socket in runtimeDir, then
         // fork/execs: libparch-shim.so --rootfs files/r --runtime-dir
@@ -154,6 +171,32 @@ class TryParchService : Service() {
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+        }
+    }
+
+    /**
+     * The session scripts ship inside the rootfs, but an already
+     * installed rootfs would otherwise keep an old parch-session-init
+     * until the user reinstalls ~850 MB. The APK bundles the current
+     * scripts as assets and syncs them into the rootfs before start
+     * (only when content differs).
+     */
+    private fun syncBundledGuestScripts(rootfsDir: File) {
+        for (name in listOf("parch-session-init", "parch-audio-forwarder")) {
+            try {
+                val bundled = assets.open(name).use { it.readBytes() }
+                val target = File(rootfsDir, "usr/local/bin/$name")
+                val current =
+                    if (target.isFile) target.readBytes() else ByteArray(0)
+                if (!bundled.contentEquals(current)) {
+                    target.parentFile?.mkdirs()
+                    target.writeBytes(bundled)
+                    Log.i(TAG, "updated guest script $name in installed rootfs")
+                }
+                target.setExecutable(true, false)
+            } catch (e: Exception) {
+                Log.w(TAG, "could not sync guest script $name: ${e.message}")
+            }
         }
     }
 

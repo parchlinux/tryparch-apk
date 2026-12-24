@@ -83,7 +83,7 @@ object RootfsManager {
         connection.instanceFollowRedirects = true
         connection.connectTimeout = 30_000
         connection.readTimeout = 60_000
-        connection.setRequestProperty("User-Agent", "tryparch/0.3.1")
+        connection.setRequestProperty("User-Agent", "tryparch/0.3.2")
         if (existing > 0) {
             connection.setRequestProperty("Range", "bytes=$existing-")
         }

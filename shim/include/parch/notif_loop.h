@@ -6,8 +6,9 @@
 // One supervisor thread services the listener fd for the whole guest
 // session (the filter is inherited across fork/exec, so every guest
 // process reports to the same listener).  For each notification the
-// supervisor reads the guest's path arguments out of guest memory with
-// process_vm_readv, resolves them against the rootfs, performs the
+// supervisor reads the guest's path arguments out of guest memory
+// (/proc/<pid>/mem; process_vm_readv is blocked by Android's zygote
+// seccomp filter), resolves them against the rootfs, performs the
 // operation itself on the host path, and answers with the result --
 // for openat() by injecting the opened fd into the guest with
 // SECCOMP_IOCTL_NOTIF_ADDFD, which avoids both TOCTOU races and writing
