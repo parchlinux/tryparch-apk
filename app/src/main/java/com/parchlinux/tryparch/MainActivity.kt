@@ -105,14 +105,29 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             return
         }
 
-        // Edge-to-edge: Phosh draws its own top bar; we only report the
-        // camera-cutout inset so it can pad for punch-hole displays.
+        // Fullscreen immersive mode: hide Android system bars (swipe to
+        // reveal transiently) and place Phosh's surface cleanly below
+        // the camera cutout so Phosh's own top bar never sits under the
+        // punch-hole or overlaps Android's status bar.
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        androidx.core.view.WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior =
+                androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
         ui = Ui(this)
 
         surfaceView = SurfaceView(this)
-        val root = FrameLayout(this)
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+        }
         root.addView(
             surfaceView,
             FrameLayout.LayoutParams(
@@ -134,13 +149,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         surfaceView.isFocusableInTouchMode = true
         surfaceView.requestFocus()
 
-        ViewCompat.setOnApplyWindowInsetsListener(surfaceView) { _, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val cutoutTop = insets
                 .getInsets(WindowInsetsCompat.Type.displayCutout()).top
-            val statusTop = insets
-                .getInsets(WindowInsetsCompat.Type.statusBars()).top
-            topInsetPx = maxOf(cutoutTop, statusTop)
-            nativeSetTopInset(topInsetPx)
+            topInsetPx = cutoutTop
+            val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
+            if (lp.topMargin != cutoutTop) {
+                lp.topMargin = cutoutTop
+                surfaceView.layoutParams = lp
+            }
+            nativeSetTopInset(0)
             insets
         }
 

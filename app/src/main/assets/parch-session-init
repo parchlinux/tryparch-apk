@@ -38,6 +38,13 @@ export QT_QPA_PLATFORM="wayland"
 export MOZ_ENABLE_WAYLAND="1"
 export SDL_VIDEODRIVER="wayland"
 export CLUTTER_BACKEND="wayland"
+# Inside an unprivileged Android sandbox, xdg-desktop-portal cannot
+# read /proc/<pid>/root and its backends crash when activated with the
+# outer WAYLAND_DISPLAY=wayland-host, stalling GTK/libadwaita apps for
+# 10s until phosh-app-tracker times them out.
+export GTK_USE_PORTAL="0"
+export GIO_USE_PORTAL="0"
+export ADW_DISABLE_PORTAL="1"
 # gdk-pixbuf 2.44+ uses glycin loaders wrapped in bwrap, which fails
 # inside an unprivileged Android app sandbox (no user/mount namespaces).
 export GLYCIN_DISABLE_SANDBOX="i-know-the-risks"
@@ -302,10 +309,11 @@ if command -v dbus-run-session >/dev/null 2>&1; then
         if [ -x /usr/local/bin/parch-audio-forwarder ]; then
             /usr/local/bin/parch-audio-forwarder &
         fi
+        parch_phosh_exec="dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP 2>/dev/null || true; exec ${PHOSH_CMD} -U"
         if [ -n "${PARCH_PHOC_CONFIG}" ]; then
-            phoc -C "${PARCH_PHOC_CONFIG}" -E "${PHOSH_CMD} -U"
+            phoc -C "${PARCH_PHOC_CONFIG}" -E "sh -c '${parch_phosh_exec}'"
         else
-            phoc -E "${PHOSH_CMD} -U"
+            phoc -E "sh -c '${parch_phosh_exec}'"
         fi
         parch_status=$?
         echo "parch-session-init: phoc exited with status ${parch_status}" >&2

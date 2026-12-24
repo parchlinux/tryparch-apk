@@ -87,6 +87,7 @@ include = [
     "nautilus",
     "gnome-text-editor",
     "gnome-calculator",
+    "gnome-control-center",
     "epiphany",
     "noto-fonts",
     "ttf-dejavu",

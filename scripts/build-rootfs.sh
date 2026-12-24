@@ -77,7 +77,7 @@ REPO_PACKAGES=(
     phosh phoc squeekboard gnome-session dbus
     pipewire pipewire-pulse wireplumber socat
     mesa vulkan-virtio
-    gnome-console nautilus gnome-text-editor gnome-calculator epiphany
+    gnome-console nautilus gnome-text-editor gnome-calculator gnome-control-center epiphany
     noto-fonts ttf-dejavu adwaita-fonts
     lsb-release opendesktop-fonts ttf-baekmuk
     sudo xdg-user-dirs gvfs glib-networking
