@@ -46,6 +46,12 @@
             android:exported="false"
             android:label="@string/setup_title" />
 
+        <activity
+            android:name=".SettingsActivity"
+            android:configChanges="orientation|screenSize|keyboard|keyboardHidden"
+            android:exported="false"
+            android:label="@string/settings_title" />
+
         <service
             android:name=".TryParchService"
             android:exported="false"

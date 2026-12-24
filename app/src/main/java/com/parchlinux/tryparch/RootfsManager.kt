@@ -14,6 +14,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.CancellationException
 
 /**
  * Rootfs lifecycle (spec sections 7-8).
@@ -76,6 +77,7 @@ object RootfsManager {
         url: String,
         dest: File,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
+        shouldCancel: () -> Boolean = { false },
     ) {
         dest.parentFile?.mkdirs()
         val existing = if (dest.isFile) dest.length() else 0L
@@ -110,6 +112,9 @@ object RootfsManager {
             FileOutputStream(dest, append).use { output ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
+                    if (shouldCancel()) {
+                        throw CancellationException("Download cancelled")
+                    }
                     val read = input.read(buffer)
                     if (read < 0) break
                     output.write(buffer, 0, read)
@@ -125,11 +130,14 @@ object RootfsManager {
     }
 
     @Throws(IOException::class)
-    fun sha256Hex(file: File): String {
+    fun sha256Hex(file: File, shouldCancel: () -> Boolean = { false }): String {
         val digest = MessageDigest.getInstance("SHA-256")
         FileInputStream(file).use { input ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
+                if (shouldCancel()) {
+                    throw CancellationException("Checksum cancelled")
+                }
                 val read = input.read(buffer)
                 if (read < 0) break
                 digest.update(buffer, 0, read)
@@ -155,10 +163,12 @@ object RootfsManager {
         archive: File,
         expectedSha256: String?,
         onProgress: (String) -> Unit = {},
+        shouldCancel: () -> Boolean = { false },
     ) {
+        if (shouldCancel()) throw CancellationException("Install cancelled")
         if (!expectedSha256.isNullOrBlank()) {
             onProgress("Verifying SHA-256…")
-            val actual = sha256Hex(archive)
+            val actual = sha256Hex(archive, shouldCancel)
             if (!actual.equals(expectedSha256.trim(), ignoreCase = true)) {
                 throw IOException(
                     "SHA-256 mismatch.\nExpected: ${expectedSha256.trim()}\nActual:   $actual",
@@ -171,6 +181,7 @@ object RootfsManager {
         deleteRecursively(staging)
         staging.mkdirs()
 
+        if (shouldCancel()) throw CancellationException("Install cancelled")
         val tarFile: File = if (isZstd(archive)) {
             onProgress(
                 "Decompressing rootfs (${archive.length() / 1_000_000} MB)… " +
@@ -184,6 +195,7 @@ object RootfsManager {
                         "(see docs/ANDROID.md) or supply an uncompressed .tar rootfs.",
                 )
             }
+            if (shouldCancel()) throw CancellationException("Install cancelled")
             decompressed
         } else {
             archive
@@ -196,17 +208,19 @@ object RootfsManager {
             TarExtractor.extract(
                 BufferedInputStream(input, 64 * 1024),
                 staging,
-            ) { consumedBytes, files ->
-                val percent = (consumedBytes * 100 / tarBytes)
-                    .toInt().coerceIn(0, 100)
-                if (percent != lastPercent) {
-                    lastPercent = percent
-                    onProgress(
-                        "Extracting rootfs… $percent% · " +
-                            "%,d files".format(files),
-                    )
-                }
-            }
+                onProgress = { consumedBytes, files ->
+                    val percent = (consumedBytes * 100 / tarBytes)
+                        .toInt().coerceIn(0, 100)
+                    if (percent != lastPercent) {
+                        lastPercent = percent
+                        onProgress(
+                            "Extracting rootfs… $percent% · " +
+                                "%,d files".format(files),
+                        )
+                    }
+                },
+                shouldCancel = shouldCancel,
+            )
         }
         onProgress("Extracting rootfs… 100%")
         Log.i(TAG, "extracted $stats")
@@ -330,6 +344,7 @@ object TarExtractor {
         input: InputStream,
         destDir: File,
         onProgress: (Long, Int) -> Unit = { _, _ -> },
+        shouldCancel: () -> Boolean = { false },
     ): Stats {
         val stats = Stats()
         val header = ByteArray(BLOCK)
@@ -341,6 +356,7 @@ object TarExtractor {
         var entriesSinceProgress = 0
 
         while (true) {
+            if (shouldCancel()) throw CancellationException("Extraction cancelled")
             if (!readFully(input, header)) break
             if (header.all { it == 0.toByte() }) {
                 // End-of-archive: two zero blocks. One is enough to stop;

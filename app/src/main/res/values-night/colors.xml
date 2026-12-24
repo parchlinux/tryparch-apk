@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <color name="ic_launcher_background">#1B2A4A</color>
+
+    <color name="md_theme_primary">#AEC6FF</color>
+    <color name="md_theme_onPrimary">#002E69</color>
+    <color name="md_theme_primaryContainer">#1F3A5F</color>
+    <color name="md_theme_onPrimaryContainer">#D8E2F5</color>
+    <color name="md_theme_secondary">#B6C6DF</color>
+    <color name="md_theme_onSecondary">#213145</color>
+    <color name="md_theme_secondaryContainer">#37475D</color>
+    <color name="md_theme_onSecondaryContainer">#D6E3F7</color>
+    <color name="md_theme_tertiary">#8FD5B0</color>
+    <color name="md_theme_onTertiary">#003826</color>
+    <color name="md_theme_surface">#111318</color>
+    <color name="md_theme_onSurface">#E3E2E8</color>
+    <color name="md_theme_surfaceVariant">#44474F</color>
+    <color name="md_theme_onSurfaceVariant">#C4C6D0</color>
+    <color name="md_theme_surfaceContainerLow">#191C20</color>
+    <color name="md_theme_surfaceContainer">#1D2024</color>
+    <color name="md_theme_surfaceContainerHigh">#272A2F</color>
+    <color name="md_theme_outline">#8E9099</color>
+    <color name="md_theme_outlineVariant">#44474F</color>
+    <color name="md_theme_error">#FFB4AB</color>
+    <color name="md_theme_onError">#690005</color>
+
+    <color name="status_success">#8FD5B0</color>
+    <color name="status_success_container">#124D31</color>
+    <color name="status_on_success_container">#D9F2E3</color>
+    <color name="status_warning">#F0C36A</color>
+    <color name="status_warning_container">#4A3600</color>
+    <color name="status_on_warning_container">#FFE2B0</color>
+    <color name="status_error">#FFB4AB</color>
+    <color name="status_error_container">#93000A</color>
+    <color name="status_on_error_container">#FFDAD6</color>
+</resources>

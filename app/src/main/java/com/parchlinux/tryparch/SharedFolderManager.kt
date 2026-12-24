@@ -31,6 +31,11 @@ object SharedFolderManager {
             .edit().putString(KEY_TREE_URI, uri.toString()).apply()
     }
 
+    fun clearTreeUri(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().remove(KEY_TREE_URI).apply()
+    }
+
     private data class SafEntry(
         val documentId: String,
         val relativePath: String,

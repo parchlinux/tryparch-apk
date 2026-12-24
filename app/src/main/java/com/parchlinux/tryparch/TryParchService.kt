@@ -51,7 +51,7 @@ class TryParchService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Must call startForeground promptly after startForegroundService.
-        startForeground(NOTIFICATION_ID, buildNotification("Starting Parch session…"))
+        startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.notification_starting)))
 
         when (intent?.action) {
             ACTION_STOP -> {
@@ -108,7 +108,7 @@ class TryParchService : Service() {
     private fun startSession() {
         if (!RootfsManager.isInstalled(this)) {
             Log.e(TAG, "rootfs not installed; refusing to start session")
-            updateNotification("Rootfs not installed — open tryparch to finish setup")
+            updateNotification(getString(R.string.notification_rootfs_missing))
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -118,7 +118,7 @@ class TryParchService : Service() {
         val shimPath = RootfsManager.shimPath(this)
         if (!File(shimPath).exists()) {
             Log.e(TAG, "parch-shim not found at $shimPath")
-            updateNotification("parch-shim missing from nativeLibraryDir")
+            updateNotification(getString(R.string.notification_shim_missing))
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -167,7 +167,7 @@ class TryParchService : Service() {
             updateNotification(getString(R.string.notification_text))
         } else {
             Log.e(TAG, "nativeStart failed")
-            updateNotification("Failed to start Parch session (see logcat: tryparch)")
+            updateNotification(getString(R.string.notification_native_failed))
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -283,6 +283,12 @@ class TryParchService : Service() {
                 .setAction(ACTION_TOGGLE_PERFORMANCE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val settingsIntent = PendingIntent.getActivity(
+            this,
+            4,
+            Intent(this, SettingsActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(text)
@@ -305,12 +311,21 @@ class TryParchService : Service() {
             )
             .addAction(
                 Notification.Action.Builder(
+                    android.R.drawable.ic_menu_manage,
+                    getString(R.string.action_settings),
+                    settingsIntent,
+                ).build(),
+            )
+            .addAction(
+                Notification.Action.Builder(
                     android.R.drawable.ic_media_play,
-                    if (TryParchSettings.isPerformanceMode(this)) {
-                        "Native res"
-                    } else {
-                        "Perf mode"
-                    },
+                    getString(
+                        if (TryParchSettings.isPerformanceMode(this)) {
+                            R.string.notification_perf_native
+                        } else {
+                            R.string.notification_perf_faster
+                        },
+                    ),
                     togglePerformanceIntent,
                 ).build(),
             )
