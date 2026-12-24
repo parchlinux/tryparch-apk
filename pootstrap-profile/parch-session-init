@@ -152,6 +152,7 @@ echo "parch-session-init: starting phoc + phosh (gpu=${parch_gpu}," \
 # squeekboard is D-Bus-activated by phosh as the on-screen keyboard;
 # enabling the a11y screen-keyboard setting makes that reliable.
 if command -v dbus-run-session >/dev/null 2>&1; then
+    # shellcheck disable=SC2016 # $PHOC_CMD etc. expand in the inner sh
     exec dbus-run-session -- sh -c '
         if command -v gsettings >/dev/null 2>&1; then
             gsettings set org.gnome.desktop.a11y.applications \

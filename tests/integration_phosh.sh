@@ -32,7 +32,7 @@ OUT_DIR=$(cd "$OUT_DIR" && pwd)
 RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$RUNTIME_DIR"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
-export HOME=${HOME:-/root}
+export HOME="${HOME:-/root}"
 export XDG_CURRENT_DESKTOP="Phosh:GNOME"
 export XDG_SESSION_TYPE=wayland
 export GDK_BACKEND=wayland

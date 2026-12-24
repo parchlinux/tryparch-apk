@@ -220,7 +220,7 @@ if [ "${#remove_list[@]}" -gt 0 ]; then
         done
     fi
 fi
-rm -rf "$ROOTFS"/boot/* "$ROOTFS"/usr/lib/modules
+rm -rf "${ROOTFS:?}"/boot/* "${ROOTFS:?}"/usr/lib/modules
 
 echo "==> Installing Parch packages"
 # If the base ever ships Noto emoji, it must go before ttf-apple-emoji
@@ -244,7 +244,7 @@ done
 # LocalFileSigLevel=Optional in the base pacman.conf, so these
 # unsigned local packages install without weakening repo SigLevel.
 pacman_guest -U "${guest_pkgs[@]}"
-rm -rf "$ROOTFS/root/parch-pkgs"
+rm -rf "${ROOTFS:?}/root/parch-pkgs"
 rm -f "$ROOTFS/usr/share/fonts/noto/NotoColorEmoji.ttf"
 
 echo "==> Users, passwords, hostname, locale"
@@ -317,7 +317,7 @@ pacman_guest -Q > "$OUTPUT.packages.txt"
 
 echo "==> Cleaning caches/logs and unmounting"
 pacman_guest -Scc >/dev/null 2>&1 || true
-rm -rf "$ROOTFS"/var/cache/pacman/pkg/* \
+rm -rf "${ROOTFS:?}"/var/cache/pacman/pkg/* \
     "$ROOTFS"/var/log/* "$ROOTFS"/tmp/* \
     "$ROOTFS/root/.cache" "$ROOTFS/home/parch/.cache" \
     "$ROOTFS/usr/bin/qemu-aarch64-static"
@@ -330,7 +330,7 @@ printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$ROOTFS/etc/resolv.conf"
 cleanup
 MOUNTS=()
 trap - EXIT
-rm -rf "$ROOTFS"/proc/* "$ROOTFS"/sys/* "$ROOTFS"/dev/* "$ROOTFS"/run/*
+rm -rf "${ROOTFS:?}"/proc/* "${ROOTFS:?}"/sys/* "${ROOTFS:?}"/dev/* "${ROOTFS:?}"/run/*
 mkdir -p "$ROOTFS/run/user/1000" "$ROOTFS/run/shm" "$ROOTFS/tmp"
 chown 1000:1000 "$ROOTFS/run/user/1000"
 chmod 0700 "$ROOTFS/run/user/1000"

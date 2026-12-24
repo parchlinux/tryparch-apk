@@ -169,6 +169,7 @@ run_runtime() {
         --rootfs "$ROOTFS" --runtime-dir "$RUNTIME_DIR" \
         --preload /usr/lib/parch/libparch_exec_preload.so -- "$@"
 }
+# shellcheck disable=SC2016 # $XDG_RUNTIME_DIR must expand in the guest
 out="$(run_runtime /bin/sh -c 'echo "xdg=$XDG_RUNTIME_DIR"' 2>&1)"
 check "guest XDG_RUNTIME_DIR ignores host env" "xdg=/run/user/1000" "$out"
 out="$(run_runtime /bin/sh -c 'cat /run/user/1000/host-file; stat -c %s /run/user/1000/host-file; ls /run/user/1000' 2>&1)"
