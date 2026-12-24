@@ -834,9 +834,36 @@ class Supervisor {
     addfd.srcfd = static_cast<__u32>(host_fd);
     addfd.newfd = 0;
     addfd.newfd_flags = (flags & O_CLOEXEC) ? O_CLOEXEC : 0;
-    // ADDFD+ SEND atomically installs the fd in the guest and answers
+    // ADDFD+SEND atomically installs the fd in the guest and answers
     // the notification with it as the return value.
-    (void)::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd);
+    if (::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) < 0) {
+      int e = errno;
+      ::close(host_fd);
+      // Linux kernels through 6.1 (including Android 6.1 GKI) reject
+      // O_PATH fds in SECCOMP_IOCTL_NOTIF_ADDFD.  Retry without O_PATH
+      // using O_RDONLY so directory/metadata fds still succeed instead
+      // of failing or deadlocking the guest.
+      if (flags & O_PATH) {
+        const int fallback_flags =
+            O_RDONLY | (flags & (O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
+                                 O_NONBLOCK));
+        const int rd_fd = ::open(host_path.c_str(), fallback_flags);
+        if (rd_fd >= 0) {
+          addfd.srcfd = static_cast<__u32>(rd_fd);
+          const int rc = ::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd);
+          e = errno;
+          ::close(rd_fd);
+          if (rc >= 0) return;
+        }
+      }
+      std::fprintf(stderr,
+                   "[parch-shim] pid=%d openat ADDFD failed for %s "
+                   "(flags=0x%x newfd_flags=0x%x): %s\n",
+                   static_cast<int>(pid), host_path.c_str(), flags,
+                   static_cast<unsigned int>(addfd.newfd_flags),
+                   std::strerror(e));
+      return respond_errno(req, e);
+    }
     ::close(host_fd);
   }
 
@@ -863,7 +890,24 @@ class Supervisor {
     if (const int e = resolve_arg(pid, dirfd, guest_path,
                                   !(flags & AT_SYMLINK_NOFOLLOW), host_path))
       return respond_errno(req, e);
-    respond_result(req, ::faccessat(AT_FDCWD, host_path.c_str(), mode, flags));
+    // Bionic's faccessat() rejects AT_EACCESS/AT_SYMLINK_NOFOLLOW with
+    // EINVAL on Android (the kernel faccessat(2) has no flags arg, and
+    // faccessat2 may be unavailable).  In this single-uid unprivileged
+    // sandbox real == effective ids, so retry without AT_EACCESS; for
+    // AT_SYMLINK_NOFOLLOW fall back to lstat(F_OK) when applicable.
+    int r = ::faccessat(AT_FDCWD, host_path.c_str(), mode, flags);
+    if (r != 0 && errno == EINVAL && (flags & AT_EACCESS)) {
+      r = ::faccessat(AT_FDCWD, host_path.c_str(), mode, flags & ~AT_EACCESS);
+    }
+    if (r != 0 && errno == EINVAL && flags == AT_SYMLINK_NOFOLLOW &&
+        mode == F_OK) {
+      struct stat st {};
+      r = ::lstat(host_path.c_str(), &st);
+    }
+    if (r != 0 && errno == EINVAL && flags != 0) {
+      r = ::faccessat(AT_FDCWD, host_path.c_str(), mode, 0);
+    }
+    respond_result(req, r);
   }
 
   void handle_newfstatat(struct seccomp_notif& req, pid_t pid,
