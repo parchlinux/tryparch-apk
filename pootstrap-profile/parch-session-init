@@ -259,6 +259,7 @@ elif [ -f /usr/share/phosh/phoc.ini ]; then
     parch_phoc_config="/usr/share/phosh/phoc.ini"
 fi
 export PARCH_PHOC_CONFIG="${parch_phoc_config}"
+export PARCH_PHOSH_EXEC="sh -c 'dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP 2>/dev/null || true; exec ${parch_phosh} -U'"
 
 parch_log "uid=$(id -u 2>/dev/null || echo '?') gid=$(id -g 2>/dev/null || echo '?') home=${HOME}"
 # shellcheck disable=SC2012 # diagnostic listing only
@@ -304,11 +305,10 @@ if command -v dbus-run-session >/dev/null 2>&1; then
         if [ -x /usr/local/bin/parch-audio-forwarder ]; then
             /usr/local/bin/parch-audio-forwarder &
         fi
-        parch_phosh_exec="dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP 2>/dev/null || true; exec ${PHOSH_CMD} -U"
         if [ -n "${PARCH_PHOC_CONFIG}" ]; then
-            phoc -C "${PARCH_PHOC_CONFIG}" -E "sh -c '${parch_phosh_exec}'"
+            phoc -C "${PARCH_PHOC_CONFIG}" -E "${PARCH_PHOSH_EXEC}"
         else
-            phoc -E "sh -c '${parch_phosh_exec}'"
+            phoc -E "${PARCH_PHOSH_EXEC}"
         fi
         parch_status=$?
         echo "parch-session-init: phoc exited with status ${parch_status}" >&2
