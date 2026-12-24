@@ -325,6 +325,14 @@ static const int trapped[] = {
 #ifdef __NR_close_range
     __NR_close_range,
 #endif
+#ifdef GUEST_TRAP_EARLY_GLIBC
+#ifdef __NR_set_robust_list
+    __NR_set_robust_list,
+#endif
+#ifdef __NR_rseq
+    __NR_rseq,
+#endif
+#endif
 };
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
@@ -456,6 +464,20 @@ EOF
         }
         out="$(run_trapped /bin/cat /etc/parch-marker 2>&1)"
         check "Android-seccomp sim: cat via /proc/pid/mem" "parch-ok" "$out"
+
+        # Simulate Android blocking set_robust_list/rseq in the *guest*
+        # only (real Android's host parch-shim uses Bionic, which does
+        # not call them during ld.so startup; glibc in the guest does,
+        # before libparch_exec_preload.so constructors can run).
+        if cc -O2 -DGUEST_TRAP_EARLY_GLIBC -o /tmp/parch-guest-trap-wrapper "$TRAP_SRC" 2>/dev/null; then
+            copy_with_libs /tmp/parch-guest-trap-wrapper /usr/bin/guest-trap-wrapper
+            out="$(run_trapped /usr/bin/guest-trap-wrapper /bin/cat /etc/parch-marker 2>&1)"
+            status=$?
+            check "Android-seccomp sim: early-glibc set_robust_list/rseq trapped" "parch-ok" "$out"
+            check_status "Android-seccomp sim: early-glibc exit status" 0 "$status"
+            check "Android-seccomp sim: ptrace SIGSYS logged" "outer seccomp SIGSYS" "$out"
+            rm -f /tmp/parch-guest-trap-wrapper
+        fi
         out="$(run_trapped /bin/sh -c 'cat /etc/parch-marker | cat; exec /bin/true' 2>&1)"
         status=$?
         check "Android-seccomp sim: pipeline + exec" "parch-ok" "$out"

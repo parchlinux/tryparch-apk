@@ -53,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -72,6 +73,7 @@ namespace {
 
 std::atomic<pid_t> g_child_pid{0};
 std::atomic<bool> g_child_exited{false};
+std::atomic<bool> g_ptrace_active{false};
 
 void forward_signal(int sig) {
   const pid_t child = g_child_pid.load(std::memory_order_relaxed);
@@ -79,9 +81,12 @@ void forward_signal(int sig) {
 }
 
 void note_child_exited(int /*sig*/) {
-  // Flag only: main reaps the child after the supervisor loop stops,
-  // so the exit status is preserved.
-  g_child_exited.store(true, std::memory_order_relaxed);
+  // When ptrace is active, SIGCHLD fires on every ptrace stop (not
+  // just exit); run_notif_loop drains waitpid(__WALL | WNOHANG) and
+  // tracks actual exit of the root child.
+  if (!g_ptrace_active.load(std::memory_order_relaxed)) {
+    g_child_exited.store(true, std::memory_order_relaxed);
+  }
 }
 
 std::string dirname_of(const std::string& path) {
@@ -432,6 +437,25 @@ int main(int argc, char** argv) {
     return 127;
   }
 
+  // Seize the guest child before releasing it into execve so outer
+  // Android seccomp SIGSYS traps (e.g. set_robust_list, rseq,
+  // close_range) are converted to -ENOSYS even before ld.so runs guest
+  // constructors or when SIGSYS is blocked.
+  const unsigned long ptrace_opts =
+      PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE |
+      PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
+  const bool ptrace_active =
+      (::ptrace(PTRACE_SEIZE, child, nullptr,
+                reinterpret_cast<void*>(ptrace_opts)) == 0);
+  if (ptrace_active) {
+    g_ptrace_active.store(true, std::memory_order_relaxed);
+  } else {
+    std::fprintf(stderr,
+                 "[parch-shim] warning: PTRACE_SEIZE failed (%s); early guest "
+                 "seccomp SIGSYS traps cannot be intercepted\n",
+                 std::strerror(errno));
+  }
+
   parch::shim::NotifConfig config;
   config.rootfs = rootfs;
   config.fake_root = fake_root;
@@ -441,6 +465,7 @@ int main(int argc, char** argv) {
   config.runtime_guest_dir = runtime_guest_dir;
   config.shared_dir = shared_dir;
   config.initial_exec_pid = child;
+  config.ptrace_trap_guard = ptrace_active;
 
   const char ack = 'R';
   const ssize_t ack_written = ::write(sockpair[0], &ack, 1);
@@ -448,14 +473,15 @@ int main(int argc, char** argv) {
   ::close(sockpair[0]);
 
   // Supervisor on the main thread (see header comment).  The loop
-  // stops when the guest child exits (SIGCHLD flag, checked on every
-  // poll timeout and after EINTR) or the listener reports the last
-  // guest process gone.
-  parch::shim::run_notif_loop(listener, config, &g_child_exited);
+  // stops when the guest child exits (SIGCHLD flag, or waitpid under
+  // ptrace) or the listener reports the last guest process gone.
+  int status = 0;
+  bool reaped = false;
+  parch::shim::run_notif_loop(listener, config, &g_child_exited, &status,
+                              &reaped);
   ::close(listener);
 
-  int status = 0;
-  pid_t waited = ::waitpid(child, &status, WNOHANG);
+  pid_t waited = reaped ? child : ::waitpid(child, &status, WNOHANG);
   if (waited == 0) {
     // Loop ended while the child is still alive (listener error):
     // without a supervisor the guest cannot make progress, so end it
@@ -471,6 +497,12 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (WIFEXITED(status)) return WEXITSTATUS(status);
-  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  if (WIFSIGNALED(status)) {
+    std::fprintf(stderr,
+                 "[parch-shim] guest pid=%d terminated by signal %d (%s)\n",
+                 static_cast<int>(child), WTERMSIG(status),
+                 ::strsignal(WTERMSIG(status)));
+    return 128 + WTERMSIG(status);
+  }
   return 1;
 }

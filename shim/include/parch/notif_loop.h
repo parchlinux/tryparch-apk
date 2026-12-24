@@ -60,6 +60,14 @@ struct NotifConfig {
   // (it cannot carry the bypass marker in its environment without
   // leaking the marker to the whole session).  0 disables.
   pid_t initial_exec_pid = 0;
+  // When true, the supervisor seized the guest tree with PTRACE_SEIZE
+  // (tracing fork/vfork/clone).  run_notif_loop drains ptrace events
+  // via waitpid(-1, ..., __WALL | WNOHANG), converts outer seccomp
+  // SIGSYS traps (si_code == SYS_SECCOMP) into -ENOSYS even before
+  // guest constructors run (covering ld.so/glibc set_robust_list and
+  // rseq), and records initial_exec_pid's wait status in
+  // *child_status / *child_reaped.
+  bool ptrace_trap_guard = false;
 };
 
 // Service notifications on `listener_fd` until it is closed, the last
@@ -67,6 +75,8 @@ struct NotifConfig {
 // becomes true.  Returns 0 on clean shutdown, -1 on a fatal listener
 // error.  Guest death mid-notification is normal and handled silently.
 int run_notif_loop(int listener_fd, const NotifConfig& config,
-                   const std::atomic<bool>* stop = nullptr);
+                   const std::atomic<bool>* stop = nullptr,
+                   int* child_status = nullptr,
+                   bool* child_reaped = nullptr);
 
 }  // namespace parch::shim

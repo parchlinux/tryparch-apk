@@ -5,20 +5,23 @@
 
 #include <algorithm>
 #include <asm/unistd.h>
+#include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/elf.h>
 #include <linux/seccomp.h>
 #include <map>
 #include <poll.h>
 #include <string>
-#include <utility>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -28,8 +31,11 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/user.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "parch/bpf_filter.h"
@@ -397,7 +403,7 @@ class Supervisor {
       // guest execve()s it reads the old image and returns 0.  Treat
       // as failure and reopen (attempt 2), which captures the new mm.
       last_guest_mem_errno_ = n == 0 ? ESRCH : errno;
-      if (errno == EINTR) {
+      if (n < 0 && errno == EINTR) {
         --attempt;
         continue;
       }
@@ -421,7 +427,7 @@ class Supervisor {
           ::pwrite(fd, buf, len, static_cast<off_t>(addr));
       if (n > 0) return n;
       last_guest_mem_errno_ = n == 0 ? ESRCH : errno;
-      if (errno == EINTR) {
+      if (n < 0 && errno == EINTR) {
         --attempt;
         continue;
       }
@@ -1637,27 +1643,145 @@ class Supervisor {
   std::map<pid_t, std::string> tracked_cwd_;
 };
 
+#ifndef SYS_SECCOMP
+#define SYS_SECCOMP 1
+#endif
+
+// Kernel ABI layout for aarch64 user_pt_regs (avoids glibc/bionic
+// header differences for PTRACE_GETREGSET / NT_PRSTATUS).
+#if defined(__aarch64__)
+struct parch_aarch64_pt_regs {
+  __u64 regs[31];
+  __u64 sp;
+  __u64 pc;
+  __u64 pstate;
+};
+#endif
+
+bool handle_sigsys_ptrace(pid_t pid, std::uint64_t logged[16]) {
+  siginfo_t info {};
+  if (::ptrace(PTRACE_GETSIGINFO, pid, nullptr, &info) != 0) return false;
+  if (info.si_code != SYS_SECCOMP) return false;
+
+  const int nr = info.si_syscall;
+  if (nr >= 0 && nr < 1024) {
+    const std::uint64_t bit = 1ull << (nr % 64);
+    if ((logged[nr / 64] & bit) == 0) {
+      logged[nr / 64] |= bit;
+      std::fprintf(stderr,
+                   "[parch-shim] outer seccomp SIGSYS in pid=%d: syscall %d "
+                   "(%s) -> ENOSYS\n",
+                   static_cast<int>(pid), nr, syscall_name(nr).c_str());
+    }
+  } else {
+    std::fprintf(stderr,
+                 "[parch-shim] outer seccomp SIGSYS in pid=%d: syscall %d -> "
+                 "ENOSYS\n",
+                 static_cast<int>(pid), nr);
+  }
+
+  // On SECCOMP_RET_TRAP, the kernel already advanced pc/rip past the
+  // syscall instruction; only the return register needs -ENOSYS.
+#if defined(__aarch64__)
+  parch_aarch64_pt_regs regs {};
+  struct iovec iov { &regs, sizeof(regs) };
+  if (::ptrace(PTRACE_GETREGSET, pid,
+               reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
+               &iov) != 0) {
+    return false;
+  }
+  regs.regs[0] = static_cast<__u64>(-static_cast<long long>(ENOSYS));
+  return ::ptrace(PTRACE_SETREGSET, pid,
+                  reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
+                  &iov) == 0;
+#elif defined(__x86_64__)
+  struct user_regs_struct regs {};
+  struct iovec iov { &regs, sizeof(regs) };
+  if (::ptrace(PTRACE_GETREGSET, pid,
+               reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
+               &iov) != 0) {
+    return false;
+  }
+  regs.rax = static_cast<decltype(regs.rax)>(-static_cast<long long>(ENOSYS));
+  return ::ptrace(PTRACE_SETREGSET, pid,
+                  reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
+                  &iov) == 0;
+#else
+#error "parch-shim supports aarch64 (Android guest) and x86_64 (host tests)"
+#endif
+}
+
+void drain_ptrace_events(pid_t root_pid, int* child_status, bool* child_reaped,
+                         std::uint64_t logged[16]) {
+  while (true) {
+    int status = 0;
+    const pid_t pid = ::waitpid(-1, &status, __WALL | WNOHANG);
+    if (pid < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pid == 0) break;
+
+    if (WIFEXITED(status) || WIFSIGNALED(status)) {
+      if (pid == root_pid) {
+        if (child_status) *child_status = status;
+        if (child_reaped) *child_reaped = true;
+      }
+      continue;
+    }
+    if (WIFSTOPPED(status)) {
+      const int sig = WSTOPSIG(status);
+      const int event = (status >> 16) & 0xffff;
+      if (event != 0) {
+        // PTRACE_EVENT_FORK / VFORK / CLONE / EXEC / STOP / EXIT.
+        (void)::ptrace(PTRACE_CONT, pid, nullptr, nullptr);
+      } else if (sig == SIGSYS && handle_sigsys_ptrace(pid, logged)) {
+        (void)::ptrace(PTRACE_CONT, pid, nullptr, nullptr);
+      } else if (sig == SIGTRAP) {
+        // Suppress ptrace-synthetic SIGTRAP (e.g. legacy post-execve stop).
+        (void)::ptrace(PTRACE_CONT, pid, nullptr, nullptr);
+      } else {
+        (void)::ptrace(PTRACE_CONT, pid, nullptr,
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(sig)));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int run_notif_loop(int listener_fd, const NotifConfig& config,
-                   const std::atomic<bool>* stop) {
+                   const std::atomic<bool>* stop, int* child_status,
+                   bool* child_reaped) {
   // Always logged (session.log on Android): proves the supervisor is
   // up, and the first-notification line below proves the guest is
   // actually issuing trapped syscalls -- the two facts that split
   // "guest never started" from "supervisor died" in a bug report.
   std::fprintf(stderr,
                "[parch-shim] supervisor ready: rootfs=%s runtime_dir=%s "
-               "shared_dir=%s fake_root=%d\n",
+               "shared_dir=%s fake_root=%d ptrace_trap_guard=%d\n",
                config.rootfs.c_str(),
                config.runtime_dir.empty() ? "(none)"
                                           : config.runtime_dir.c_str(),
                config.shared_dir.empty() ? "(none)"
                                          : config.shared_dir.c_str(),
-               config.fake_root ? 1 : 0);
+               config.fake_root ? 1 : 0, config.ptrace_trap_guard ? 1 : 0);
+  if (child_reaped) *child_reaped = false;
   Supervisor supervisor(listener_fd, config);
+  std::uint64_t logged_sigsys[16] {};
   bool first_notification = true;
+  bool root_reaped = false;
   while (true) {
-    if (stop && stop->load(std::memory_order_relaxed)) return 0;
+    if (config.ptrace_trap_guard) {
+      drain_ptrace_events(config.initial_exec_pid, child_status, &root_reaped,
+                          logged_sigsys);
+      if (root_reaped) {
+        if (child_reaped) *child_reaped = true;
+        return 0;
+      }
+    } else if (stop && stop->load(std::memory_order_relaxed)) {
+      return 0;
+    }
     struct pollfd pfd {};
     pfd.fd = listener_fd;
     pfd.events = POLLIN;
@@ -1666,7 +1790,7 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
       if (errno == EINTR) continue;
       return -1;
     }
-    if (poll_result == 0) continue;  // timeout: re-check stop flag
+    if (poll_result == 0) continue;  // timeout: re-check stop/ptrace
     if (pfd.revents & (POLLERR | POLLNVAL)) return 0;
     if (!(pfd.revents & (POLLIN | POLLHUP))) continue;
 
@@ -1675,6 +1799,11 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
       if (errno == EINTR || errno == EAGAIN) continue;
       // ENOENT/EINVAL here typically means the last guest process is
       // gone; that is a clean end of session, not a supervisor error.
+      if (config.ptrace_trap_guard) {
+        drain_ptrace_events(config.initial_exec_pid, child_status, &root_reaped,
+                            logged_sigsys);
+        if (root_reaped && child_reaped) *child_reaped = true;
+      }
       return 0;
     }
     if (first_notification) {
