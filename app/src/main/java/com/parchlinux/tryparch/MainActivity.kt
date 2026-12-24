@@ -323,7 +323,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             isFillViewport = true
             isClickable = true
             setBackgroundColor(ui.color(R.color.md_theme_surface))
-            addView(content, ScrollView.LayoutParams(
+            addView(content, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ))
