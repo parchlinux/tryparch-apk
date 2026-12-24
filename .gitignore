@@ -9,3 +9,6 @@ local.properties
 frames/
 phosh-test-out/
 phosh-test-out-*/
+
+# Built by scripts/build-virglrenderer-android.sh; not committed.
+app/src/main/jniLibs/

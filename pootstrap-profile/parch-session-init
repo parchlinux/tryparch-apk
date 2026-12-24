@@ -54,9 +54,14 @@ export PHOSH_CMD="${parch_phosh}"
 # milestone; v0.1 always takes the fallback path on Android.
 if [ -S "${XDG_RUNTIME_DIR}/venus.sock" ] || \
    { [ -n "${TRYPARCH_RUNTIME_DIR:-}" ] && [ -S "${TRYPARCH_RUNTIME_DIR}/venus.sock" ]; }; then
-    export MESA_LOADER_DRIVER_OVERRIDE="zink"
+    # GPU mode: Zink (OpenGL-on-Vulkan) over Venus to the host GPU.
+    # Software-rendering flags must never leak into this branch.
+    unset LIBGL_ALWAYS_SOFTWARE
+    unset MESA_LOADER_DRIVER_OVERRIDE
     export GALLIUM_DRIVER="zink"
     export WLR_RENDERER="gles2"
+    # Lazy descriptors help Zink on tile-based mobile GPUs (Mali).
+    export ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}"
     # Venus over the vtest socket served by the APK's
     # virgl_test_server --venus (gpu-host).  VN_DEBUG=vtest selects
     # the socket transport in guest Mesa's Venus driver.
@@ -68,14 +73,32 @@ if [ -S "${XDG_RUNTIME_DIR}/venus.sock" ] || \
         export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/virtio_icd.aarch64.json"
     elif [ -f /usr/share/vulkan/icd.d/virtio_icd.json ]; then
         export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/virtio_icd.json"
+    else
+        echo "parch-session-init: WARNING venus.sock present but no" \
+            "virtio Vulkan ICD found (vulkan-virtio package missing?);" \
+            "Zink will likely fail and phoc may not start" >&2
     fi
+    # Older Mesa/Vulkan loaders honour VK_ICD_FILENAMES instead.
+    if [ -n "${VK_DRIVER_FILES:-}" ]; then
+        export VK_ICD_FILENAMES="${VK_DRIVER_FILES}"
+    fi
+    echo "parch-session-init: GPU renderer: venus/zink" \
+        "(socket=${VTEST_SOCKET_NAME} icd=${VK_DRIVER_FILES:-default})" >&2
     # Persistent Mesa shader cache in the guest home.
     export MESA_SHADER_CACHE_DIR="${HOME}/.cache/mesa_shader_cache"
     parch_gpu="venus/zink"
 else
+    # Software fallback ONLY when the Venus host socket is absent
+    # (GPU host not packaged or failed to start; see gpu-host.log).
+    unset GALLIUM_DRIVER
+    unset VN_DEBUG
+    unset VTEST_SOCKET_NAME
+    unset VTEST_SOCKET
     export WLR_RENDERER="pixman"
     export LIBGL_ALWAYS_SOFTWARE="1"
     parch_gpu="pixman (software)"
+    echo "parch-session-init: WARNING no venus.sock at" \
+        "${XDG_RUNTIME_DIR}/venus.sock; software rendering" >&2
 fi
 
 if [ "${1:-}" = "--check" ]; then

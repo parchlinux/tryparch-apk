@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
-    <style name="Theme.TryParch" parent="Theme.AppCompat.NoActionBar">
+    <!-- Material 3 for setup/settings surfaces. Dynamic color is
+         applied at runtime in SetupWizardActivity where available. -->
+    <style name="Theme.TryParch" parent="Theme.Material3.DayNight.NoActionBar" />
+
+    <!-- The Phosh session surface stays plain black edge-to-edge. -->
+    <style name="Theme.TryParch.Session" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">@android:color/black</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

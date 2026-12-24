@@ -22,8 +22,8 @@ android {
         // targets 28 while compiling against 35. Do not "fix" this
         // without an alternative exec strategy. See docs/ANDROID.md.
         targetSdk = 28
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -96,4 +96,5 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
+    implementation(libs.material)
 }

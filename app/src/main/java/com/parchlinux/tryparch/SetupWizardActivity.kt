@@ -1,35 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.parchlinux.tryparch
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.view.ContextThemeWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.color.DynamicColors
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.switchmaterial.SwitchMaterial
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import java.io.File
 import kotlin.concurrent.thread
 
 /**
- * Five-stage first-run wizard (spec section 8.1). Programmatic UI on
- * purpose: no layout XML to keep in sync while the flow is still moving.
- * Each stage persists a checkpoint in SharedPreferences so an interrupted
- * download/extraction resumes where it left off.
+ * First-run setup wizard (spec section 8.1), Material 3.
+ *
+ * Programmatic UI on purpose: no layout XML to keep in sync while the
+ * flow is still moving. Each stage persists a checkpoint in
+ * SharedPreferences so an interrupted download/extraction resumes where
+ * it left off.
  *
  *   1. Device probe        2. Phantom-process restriction
- *   3. Rootfs download/extract (resumable, SHA-256 verified)
+ *   3. Rootfs download or local file (resumable, SHA-256 verified)
  *   4. Host daemon binding + 5. Session launch happen in
  *      TryParchService when MainActivity opens; this wizard hands off.
  */
@@ -39,24 +51,50 @@ class SetupWizardActivity : AppCompatActivity() {
     private lateinit var phantomStatus: TextView
     private lateinit var rootfsStatus: TextView
     private lateinit var sharedStatus: TextView
-    private lateinit var urlField: EditText
-    private lateinit var shaField: EditText
+    private lateinit var urlField: TextInputEditText
+    private lateinit var shaField: TextInputEditText
+    private lateinit var progress: LinearProgressIndicator
+    private val busyButtons = mutableListOf<MaterialButton>()
 
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
 
+    /**
+     * Rootfs picker. ACTION_OPEN_DOCUMENT is the primary route, but some
+     * OEM pickers (MIUI/HyperOS in particular) hide or grey out files
+     * with unknown extensions such as `.tar.zst` even for a wildcard type. The
+     * "file manager" fallback uses ACTION_GET_CONTENT, which routes to
+     * the OEM file manager and shows every file. Both land here.
+     */
     private val pickRootfs =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-            if (uri != null) installFromUri(uri)
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val uri = result.data?.data
+            if (uri != null) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                } catch (_: SecurityException) {
+                    // GET_CONTENT grants are not persistable; the copy
+                    // below happens immediately, so that is fine.
+                }
+                installFromUri(uri)
+            }
         }
 
     private val pickSharedFolder =
         registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
             if (uri != null) {
-                contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                    )
+                } catch (_: SecurityException) {
+                    toast("Could not keep access to that folder; pick it again")
+                    return@registerForActivityResult
+                }
                 SharedFolderManager.setTreeUri(this, uri)
                 toast("Shared folder set; it will appear as ~/Shared in Parch")
                 refreshSharedStatus()
@@ -64,109 +102,141 @@ class SetupWizardActivity : AppCompatActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        DynamicColors.applyToActivityIfAvailable(this)
         super.onCreate(savedInstanceState)
         title = getString(R.string.setup_title)
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(20))
+            setPadding(dp(20), dp(24), dp(20), dp(32))
         }
-        val scroll = ScrollView(this)
-        scroll.addView(column)
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(column, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+        }
         setContentView(scroll)
 
-        column.addView(heading("tryparch setup"))
-        column.addView(body(
-            "Parch GNU/Linux Mobile with Phosh, running unrooted in this " +
-                "app's sandbox. Five short stages; progress is saved if " +
-                "you leave and come back.",
+        column.addView(text("tryparch", 32f, bold = true))
+        column.addView(text(
+            "Parch GNU/Linux Mobile with Phosh, running unrooted in " +
+                "this app's sandbox. A few short steps; progress is " +
+                "saved if you leave and come back.",
+            16f, secondary = true, topPad = 8,
         ))
 
-        // ---- Stage 1: device probe ----
-        column.addView(heading("1. Device probe"))
-        probeStatus = body("")
-        column.addView(probeStatus)
-        column.addView(button("Re-run probe") { runProbe() })
-
-        // ---- Stage 2: phantom process restriction ----
-        column.addView(heading("2. Child process limit"))
-        phantomStatus = body(phantomInstructions())
-        column.addView(phantomStatus)
-        if (Build.VERSION.SDK_INT >= 33) {
-            column.addView(button("Open Developer options") {
-                try {
-                    startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-                } catch (e: Exception) {
-                    toast("Developer options not available: ${e.message}")
-                }
-            })
-        } else {
-            column.addView(button("Copy ADB command") {
-                val clipboard =
-                    getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(
-                    ClipData.newPlainText("tryparch adb", ADB_PHANTOM_COMMAND),
-                )
-                toast("ADB command copied")
-            })
-        }
-        column.addView(button("I've done this") {
-            setCheckpoint(STAGE_PHANTOM, true)
-            refreshPhantomStatus()
+        // ---- Step 1: device probe ----
+        column.addView(card("1 · Your device") { body ->
+            probeStatus = text("", 15f)
+            body.addView(probeStatus)
+            body.addView(tonalButton("Re-run check") { runProbe() })
         })
 
-        // ---- Stage 3: rootfs ----
-        column.addView(heading("3. Parch rootfs"))
-        rootfsStatus = body("")
-        column.addView(rootfsStatus)
-        urlField = EditText(this).apply {
-            hint = "Rootfs URL (tryparch-rootfs-aarch64.tar.zst)"
-            setSingleLine(true)
-        }
-        column.addView(urlField)
-        shaField = EditText(this).apply {
-            hint = "Expected SHA-256 (recommended)"
-            setSingleLine(true)
-        }
-        column.addView(shaField)
-        column.addView(button("Download and install rootfs") { downloadAndInstall() })
-        column.addView(button("Pick a local rootfs file instead") {
-            pickRootfs.launch(arrayOf("*/*"))
+        // ---- Step 2: phantom process restriction ----
+        column.addView(card("2 · Child process limit") { body ->
+            phantomStatus = text("", 15f)
+            body.addView(phantomStatus)
+            if (Build.VERSION.SDK_INT >= 33) {
+                body.addView(tonalButton("Open Developer options") {
+                    try {
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
+                        )
+                    } catch (e: Exception) {
+                        toast("Developer options not available: ${e.message}")
+                    }
+                })
+            } else if (Build.VERSION.SDK_INT == 32) {
+                body.addView(tonalButton("Copy ADB command") {
+                    val clipboard =
+                        getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText("tryparch adb", ADB_PHANTOM_COMMAND),
+                    )
+                    toast("ADB command copied")
+                })
+            }
+            body.addView(outlinedButton("I've done this") {
+                setCheckpoint(STAGE_PHANTOM, true)
+                refreshPhantomStatus()
+            })
+        })
+
+        // ---- Step 3: rootfs ----
+        column.addView(card("3 · Parch system image") { body ->
+            rootfsStatus = text("", 15f)
+            body.addView(rootfsStatus)
+            progress = LinearProgressIndicator(this).apply {
+                isIndeterminate = true
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(6),
+                ).apply { topMargin = dp(12); bottomMargin = dp(4) }
+            }
+            body.addView(progress)
+
+            body.addView(filledButton("Choose rootfs file from storage") {
+                launchRootfsPicker(useFileManager = false)
+            }.also { busyButtons += it })
+            body.addView(outlinedButton("File not shown? Use file manager") {
+                launchRootfsPicker(useFileManager = true)
+            }.also { busyButtons += it })
+
+            body.addView(text("…or download it:", 15f, secondary = true, topPad = 16))
+            urlField = input(
+                body,
+                hint = "Rootfs URL",
+                initial = DEFAULT_ROOTFS_URL,
+            )
+            shaField = input(body, hint = "Expected SHA-256 (optional)")
+            body.addView(tonalButton("Download and install") { downloadAndInstall() }
+                .also { busyButtons += it })
         })
 
         // ---- Performance mode ----
-        column.addView(heading("Performance"))
-        column.addView(body(
-            "Rendering is software-only for now. Performance mode " +
-                "renders Phosh at 75% of panel resolution (56% of the " +
-                "pixels) and upscales, which is much smoother. Turn it " +
-                "off for native-resolution sharpness. You can also " +
-                "switch later from the session notification.",
-        ))
-        column.addView(Switch(this).apply {
-            text = "Performance mode (75% render resolution)"
-            isChecked = TryParchSettings.isPerformanceMode(this@SetupWizardActivity)
-            setOnCheckedChangeListener { _, enabled ->
-                TryParchSettings.setPerformanceMode(this@SetupWizardActivity, enabled)
-            }
+        column.addView(card("Performance") { body ->
+            body.addView(text(
+                "Rendering is software-only for now. Performance mode " +
+                    "renders Phosh at 75% of panel resolution (56% of " +
+                    "the pixels) and upscales, which is much smoother. " +
+                    "Turn it off for native-resolution sharpness. You " +
+                    "can also switch later from the session notification.",
+                15f,
+            ))
+            body.addView(SwitchMaterial(this).apply {
+                text = "Performance mode (75% render resolution)"
+                textSize = 15f
+                isChecked = TryParchSettings.isPerformanceMode(this@SetupWizardActivity)
+                setPadding(0, dp(12), 0, 0)
+                setOnCheckedChangeListener { _, enabled ->
+                    TryParchSettings.setPerformanceMode(this@SetupWizardActivity, enabled)
+                }
+            })
         })
 
         // ---- Shared folder (SAF) ----
-        column.addView(heading("Shared folder"))
-        sharedStatus = body("")
-        column.addView(sharedStatus)
-        column.addView(button("Choose shared folder") {
-            pickSharedFolder.launch(null)
+        column.addView(card("Shared folder") { body ->
+            sharedStatus = text("", 15f)
+            body.addView(sharedStatus)
+            body.addView(tonalButton("Choose shared folder") {
+                pickSharedFolder.launch(null)
+            })
         })
 
-        // ---- Stages 4-5: launch ----
-        column.addView(heading("4–5. Start Phosh"))
-        column.addView(body(
-            "The Wayland host socket is bound and the session launched by " +
-                "a foreground service, so Phosh keeps running when you " +
-                "switch apps. Use the notification to restart or shut down.",
-        ))
-        column.addView(button("Launch Parch / Phosh") { launchSession() })
+        // ---- Launch ----
+        column.addView(card("4 · Start Phosh") { body ->
+            body.addView(text(
+                "The Wayland host socket is bound and the session is " +
+                    "launched by a foreground service, so Phosh keeps " +
+                    "running when you switch apps. Use the notification " +
+                    "to restart or shut down.",
+                15f,
+            ))
+            body.addView(filledButton("Launch Parch / Phosh") { launchSession() }
+                .also { busyButtons += it })
+        })
 
         runProbe()
         refreshPhantomStatus()
@@ -174,13 +244,226 @@ class SetupWizardActivity : AppCompatActivity() {
         refreshSharedStatus()
     }
 
+    // ------------------------------------------------------------------
+    // Rootfs picking / install
+    // ------------------------------------------------------------------
+
+    private fun launchRootfsPicker(useFileManager: Boolean) {
+        val intent = if (useFileManager) {
+            Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_MIME_TYPES, ROOTFS_MIME_TYPES)
+            }
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_MIME_TYPES, ROOTFS_MIME_TYPES)
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                )
+            }
+        }
+        try {
+            pickRootfs.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            if (!useFileManager) {
+                // No documents UI on this ROM: go straight to the
+                // file-manager route instead of dead-ending.
+                launchRootfsPicker(useFileManager = true)
+            } else {
+                toast("No file picker available on this device")
+            }
+        }
+    }
+
+    private fun installFromUri(uri: Uri) {
+        val expectedSha = shaField.text?.toString()?.trim().orEmpty()
+        val (displayName, sizeBytes) = queryDisplayNameAndSize(uri)
+        val label = displayName ?: "selected file"
+        if (displayName != null &&
+            !displayName.endsWith(".tar.zst", ignoreCase = true) &&
+            !displayName.endsWith(".tar", ignoreCase = true)
+        ) {
+            toast("That doesn't look like a rootfs (.tar.zst): $displayName")
+            return
+        }
+        if (sizeBytes > 0) {
+            // Copy + decompressed tar + extracted tree need roughly
+            // 5x the compressed size free; fail early with a clear
+            // message instead of halfway through extraction.
+            val free = filesDir.usableSpace
+            if (free in 1 until sizeBytes * 5) {
+                rootfsStatus.text = "Not enough free storage: installing " +
+                    "$label (${formatMb(sizeBytes)}) needs about " +
+                    "${formatMb(sizeBytes * 5)} free, you have " +
+                    "${formatMb(free)}. Free some space and try again."
+                return
+            }
+        }
+        setBusy(true, "Copying $label…")
+        thread(name = "tryparch-rootfs-copy") {
+            try {
+                val archive = File(cacheDir, "tryparch-rootfs-picked.tar.zst")
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException(
+                        "Could not open $label. If it is on an SD card " +
+                            "or in a cloud folder, copy it to internal " +
+                            "storage (Download) and pick it again.",
+                    )
+                input.use { stream ->
+                    archive.outputStream().use { output ->
+                        val buffer = ByteArray(256 * 1024)
+                        var done = 0L
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            done += read
+                            if (sizeBytes > 0) {
+                                val pct = (done * 100 / sizeBytes).toInt()
+                                runOnUiThread {
+                                    setProgressPercent(pct)
+                                    rootfsStatus.text = "Copying $label… " +
+                                        "${formatMb(done)} / " +
+                                        "${formatMb(sizeBytes)} ($pct%)"
+                                }
+                            }
+                        }
+                        output.fd.sync()
+                    }
+                }
+                installArchive(archive, expectedSha)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    setBusy(false)
+                    rootfsStatus.text = "Install failed: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun queryDisplayNameAndSize(uri: Uri): Pair<String?, Long> {
+        var name: String? = null
+        var size = -1L
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null, null, null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        name = cursor.getString(nameIdx)
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Name/size are advisory; the copy itself is the real test.
+        }
+        if (name == null) {
+            name = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+        }
+        return name to size
+    }
+
+    private fun downloadAndInstall() {
+        val url = urlField.text?.toString()?.trim().orEmpty()
+        if (url.isEmpty()) {
+            toast("Enter a rootfs URL, or choose a local file")
+            return
+        }
+        val expectedSha = shaField.text?.toString()?.trim().orEmpty()
+        setBusy(true, "Downloading…")
+        thread(name = "tryparch-rootfs-download") {
+            try {
+                val archive = File(cacheDir, "tryparch-rootfs-download.tar.zst")
+                RootfsManager.downloadResumable(url, archive) { done, total ->
+                    runOnUiThread {
+                        if (total > 0) {
+                            val pct = (done * 100 / total).toInt()
+                            setProgressPercent(pct)
+                            rootfsStatus.text = "Downloading… " +
+                                "${formatMb(done)} / ${formatMb(total)} ($pct%)"
+                        } else {
+                            rootfsStatus.text = "Downloading… ${formatMb(done)}"
+                        }
+                    }
+                }
+                installArchive(archive, expectedSha)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    setBusy(false)
+                    rootfsStatus.text =
+                        "Download failed: ${e.message}\nTap download again to resume."
+                }
+            }
+        }
+    }
+
+    /** Runs on a background thread. */
+    private fun installArchive(archive: File, expectedSha: String) {
+        try {
+            runOnUiThread { setProgressPercent(-1) }
+            RootfsManager.installFromFile(this, archive, expectedSha) { message ->
+                runOnUiThread { rootfsStatus.text = message }
+            }
+            setCheckpoint(STAGE_ROOTFS, true)
+            runOnUiThread {
+                setBusy(false)
+                refreshRootfsStatus()
+                toast("Rootfs installed — ready to launch")
+            }
+        } catch (e: Exception) {
+            runOnUiThread {
+                setBusy(false)
+                rootfsStatus.text = "Install failed: ${e.message}"
+            }
+        }
+    }
+
+    private fun setBusy(busy: Boolean, message: String? = null) {
+        if (message != null) rootfsStatus.text = message
+        progress.visibility = if (busy) View.VISIBLE else View.GONE
+        if (busy) setProgressPercent(-1)
+        busyButtons.forEach { it.isEnabled = !busy }
+    }
+
+    /** [percent] < 0 means indeterminate. */
+    private fun setProgressPercent(percent: Int) {
+        if (percent < 0) {
+            progress.isIndeterminate = true
+        } else {
+            progress.isIndeterminate = false
+            progress.setProgressCompat(percent, true)
+        }
+    }
+
+    private fun formatMb(bytes: Long): String =
+        if (bytes >= 1_000_000_000) {
+            "%.1f GB".format(bytes / 1_000_000_000.0)
+        } else {
+            "${bytes / 1_000_000} MB"
+        }
+
+    // ------------------------------------------------------------------
+    // Status / stages
+    // ------------------------------------------------------------------
+
     private fun runProbe() {
         val probe = DeviceProbe.run(this)
         probeStatus.text = probe.summary() +
             if (probe.isSupported) {
-                "\n\nThis device can run tryparch."
+                "\n\n✓ This device can run tryparch."
             } else {
-                "\n\nThis device does not meet the hard requirements " +
+                "\n\n✗ This device does not meet the hard requirements " +
                     "(ARM64, Android 11+, enough free storage)."
             }
         setCheckpoint(STAGE_PROBE, probe.isSupported)
@@ -188,13 +471,13 @@ class SetupWizardActivity : AppCompatActivity() {
 
     private fun phantomInstructions(): String = when {
         Build.VERSION.SDK_INT >= 33 ->
-            "Android 12+ kills apps with more than 32 child processes; a " +
-                "Phosh session needs more. In Developer options, enable " +
-                "\"Disable child process restrictions\", then come back " +
-                "and tap \"I've done this\". (One-time, per device.)"
+            "Android 12+ kills apps with more than 32 child processes; " +
+                "a Phosh session needs more. In Developer options, " +
+                "enable \"Disable child process restrictions\", then " +
+                "come back and tap \"I've done this\". (One-time, per device.)"
         Build.VERSION.SDK_INT == 32 ->
-            "Android 12 kills apps with more than 32 child processes; a " +
-                "Phosh session needs more. From a computer with ADB, run:\n\n" +
+            "Android 12 kills apps with more than 32 child processes; " +
+                "a Phosh session needs more. From a computer with ADB, run:\n\n" +
                 ADB_PHANTOM_COMMAND +
                 "\n\nThen tap \"I've done this\"."
         else ->
@@ -209,19 +492,20 @@ class SetupWizardActivity : AppCompatActivity() {
 
     private fun refreshRootfsStatus() {
         rootfsStatus.text = if (RootfsManager.isInstalled(this)) {
-            "✓ Rootfs installed at files/r. Reinstalling replaces it " +
-                "(your previous rootfs is kept until extraction succeeds)."
+            "✓ Rootfs installed. Reinstalling replaces it (your " +
+                "previous rootfs is kept until extraction succeeds)."
         } else {
-            "No rootfs installed yet. Download the aarch64 android-phosh " +
-                "rootfs (about 650–850 MB compressed) or pick a local file. " +
-                "Downloads resume if interrupted."
+            "No rootfs installed yet. Choose the " +
+                "tryparch-rootfs-aarch64.tar.zst file you downloaded " +
+                "(about 850 MB), or download it below. Downloads " +
+                "resume if interrupted."
         }
     }
 
     private fun refreshSharedStatus() {
         val uri = SharedFolderManager.treeUri(this)
         sharedStatus.text = if (uri != null) {
-            "Shared folder: $uri\nMirrored to ~/Shared in the Parch " +
+            "✓ Shared folder set.\nMirrored to ~/Shared in the Parch " +
                 "session (syncs every minute, last write wins)."
         } else {
             "Optional: pick an Android folder to share with the Parch " +
@@ -229,86 +513,9 @@ class SetupWizardActivity : AppCompatActivity() {
         }
     }
 
-    private fun downloadAndInstall() {
-        val url = urlField.text.toString().trim()
-        if (url.isEmpty()) {
-            toast("Enter a rootfs URL, or pick a local file")
-            return
-        }
-        val expectedSha = shaField.text.toString().trim()
-        setRootfsBusy("Downloading…")
-        thread(name = "tryparch-rootfs-download") {
-            try {
-                val archive = File(cacheDir, "tryparch-rootfs-download")
-                RootfsManager.downloadResumable(url, archive) { done, total ->
-                    runOnUiThread {
-                        rootfsStatus.text = if (total > 0) {
-                            "Downloading… ${done / 1_000_000} / ${total / 1_000_000} MB"
-                        } else {
-                            "Downloading… ${done / 1_000_000} MB"
-                        }
-                    }
-                }
-                installArchive(archive, expectedSha)
-            } catch (e: Exception) {
-                runOnUiThread {
-                    rootfsStatus.text =
-                        "Download failed: ${e.message}\nTap download again to resume."
-                }
-            }
-        }
-    }
-
-    private fun installFromUri(uri: Uri) {
-        val expectedSha = shaField.text.toString().trim()
-        setRootfsBusy("Copying selected file…")
-        thread(name = "tryparch-rootfs-copy") {
-            try {
-                val archive = File(cacheDir, "tryparch-rootfs-picked")
-                val input = contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("Could not open selected file")
-                input.use { stream ->
-                    archive.outputStream().use { output -> stream.copyTo(output) }
-                }
-                // Preserve .zst detection when the picked name had it.
-                val named = if (uri.toString().endsWith(".zst")) {
-                    File(cacheDir, "tryparch-rootfs-picked.tar.zst").also {
-                        it.delete()
-                        archive.renameTo(it)
-                    }
-                } else {
-                    archive
-                }
-                installArchive(named, expectedSha)
-            } catch (e: Exception) {
-                runOnUiThread { rootfsStatus.text = "Install failed: ${e.message}" }
-            }
-        }
-    }
-
-    /** Runs on a background thread. */
-    private fun installArchive(archive: File, expectedSha: String) {
-        try {
-            RootfsManager.installFromFile(this, archive, expectedSha) { message ->
-                runOnUiThread { rootfsStatus.text = message }
-            }
-            setCheckpoint(STAGE_ROOTFS, true)
-            runOnUiThread {
-                refreshRootfsStatus()
-                toast("Rootfs installed — ready to launch")
-            }
-        } catch (e: Exception) {
-            runOnUiThread { rootfsStatus.text = "Install failed: ${e.message}" }
-        }
-    }
-
-    private fun setRootfsBusy(message: String) {
-        rootfsStatus.text = message
-    }
-
     private fun launchSession() {
         if (!RootfsManager.isInstalled(this)) {
-            toast("Install the rootfs first (stage 3)")
+            toast("Install the rootfs first (step 3)")
             return
         }
         if (!prefs.getBoolean(STAGE_PHANTOM, Build.VERSION.SDK_INT < 32)) {
@@ -323,32 +530,121 @@ class SetupWizardActivity : AppCompatActivity() {
         prefs.edit().putBoolean(stage, done).apply()
     }
 
-    // ---- tiny programmatic-UI helpers ----
+    // ------------------------------------------------------------------
+    // Material 3 programmatic-UI helpers
+    // ------------------------------------------------------------------
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
-    private fun heading(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 20f
-        setPadding(0, dp(24), 0, dp(8))
+    private fun text(
+        value: String,
+        sizeSp: Float,
+        bold: Boolean = false,
+        secondary: Boolean = false,
+        topPad: Int = 0,
+    ): TextView = TextView(this).apply {
+        text = value
+        textSize = sizeSp
+        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setTextColor(
+            MaterialColors.getColor(
+                this,
+                if (secondary) {
+                    com.google.android.material.R.attr.colorOnSurfaceVariant
+                } else {
+                    com.google.android.material.R.attr.colorOnSurface
+                },
+            ),
+        )
+        if (topPad > 0) setPadding(0, dp(topPad), 0, 0)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         )
     }
 
-    private fun body(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 15f
-        setPadding(0, dp(4), 0, dp(8))
+    private fun card(title: String, fill: (LinearLayout) -> Unit): MaterialCardView {
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(20))
+        }
+        body.addView(text(title, 20f, bold = true).apply {
+            setPadding(0, 0, 0, dp(8))
+        })
+        fill(body)
+        return MaterialCardView(this).apply {
+            radius = dp(20).toFloat()
+            cardElevation = 0f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16) }
+            addView(body)
+        }
     }
 
-    private fun button(text: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            this.text = text
+    private fun button(
+        label: String,
+        styleAttr: Int,
+        onClick: () -> Unit,
+    ): MaterialButton = MaterialButton(this, null, styleAttr).apply {
+        text = label
+        gravity = Gravity.CENTER
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(12) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun filledButton(label: String, onClick: () -> Unit): MaterialButton =
+        button(label, com.google.android.material.R.attr.materialButtonStyle, onClick)
+
+    private fun tonalButton(label: String, onClick: () -> Unit): MaterialButton {
+        // No materialButtonTonalStyle attr in Material 1.12; apply the
+        // tonal button style through a theme wrapper instead.
+        val themed = ContextThemeWrapper(
+            this,
+            com.google.android.material.R.style.Widget_Material3_Button_TonalButton,
+        )
+        return MaterialButton(themed).apply {
+            text = label
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
             setOnClickListener { onClick() }
         }
+    }
+
+    private fun outlinedButton(label: String, onClick: () -> Unit): MaterialButton =
+        button(label, com.google.android.material.R.attr.materialButtonOutlinedStyle, onClick)
+
+    private fun input(
+        parent: LinearLayout,
+        hint: String,
+        initial: String = "",
+    ): TextInputEditText {
+        val edit = TextInputEditText(this).apply {
+            setSingleLine(true)
+            if (initial.isNotEmpty()) setText(initial)
+        }
+        val layout = TextInputLayout(
+            this, null,
+            com.google.android.material.R.attr.textInputOutlinedStyle,
+        ).apply {
+            this.hint = hint
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+            addView(edit)
+        }
+        parent.addView(layout)
+        return edit
+    }
 
     private fun toast(message: String) =
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -359,6 +655,19 @@ class SetupWizardActivity : AppCompatActivity() {
         private const val STAGE_PHANTOM = "stage2_phantom"
         private const val STAGE_ROOTFS = "stage3_rootfs"
         private const val STAGE_LAUNCH = "stage5_launch"
+
+        /** Stable asset name across releases, so /latest/ always works. */
+        const val DEFAULT_ROOTFS_URL =
+            "https://github.com/parchlinux/tryparch-apk/releases/latest/" +
+                "download/tryparch-rootfs-aarch64.tar.zst"
+
+        private val ROOTFS_MIME_TYPES = arrayOf(
+            "application/octet-stream",
+            "application/zstd",
+            "application/x-zstd",
+            "application/x-tar",
+            "*/*",
+        )
 
         const val ADB_PHANTOM_COMMAND =
             "adb shell settings put global settings_enable_monitor_phantom_procs false"

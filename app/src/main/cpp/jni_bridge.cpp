@@ -55,6 +55,7 @@ std::mutex g_mutex;
 std::unique_ptr<parch::host::WaylandHost> g_host;
 parch::android::AndroidPresenter g_presenter;
 pid_t g_session_pid = -1;
+int g_session_exit_status = -1;  // waitpid status of last exited session
 pid_t g_gpu_pid = -1;
 int g_top_inset_px = 0;  // panel pixels
 int g_panel_width = 0;
@@ -123,6 +124,7 @@ bool SessionRunningLocked() {
   const pid_t result = waitpid(g_session_pid, &status, WNOHANG);
   if (result == g_session_pid) {
     LOGI("parch-shim session exited, status=%d", status);
+    g_session_exit_status = status;
     g_session_pid = -1;
     return false;
   }
@@ -186,6 +188,15 @@ pid_t SpawnSessionLocked(const std::string& runtime_dir,
   }
   argv.push_back(nullptr);
 
+  // Session header in the log so the boot overlay's log tail shows
+  // where this attempt began (the file is append-only across runs).
+  if (const int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+      fd >= 0) {
+    const char header[] = "\n=== tryparch session start ===\n";
+    const ssize_t ignored = write(fd, header, sizeof(header) - 1);
+    (void)ignored;
+    close(fd);
+  }
   const pid_t pid = fork();
   if (pid < 0) {
     LOGE("fork for parch-shim failed: %s", std::strerror(errno));
@@ -206,6 +217,9 @@ pid_t SpawnSessionLocked(const std::string& runtime_dir,
     }
     chdir(rootfs_dir.c_str());
     execve(shim_path.c_str(), argv.data(), envp.data());
+    // stderr is session.log: never die silently with a bare 127.
+    dprintf(STDERR_FILENO, "tryparch: execve(%s) failed: %s\n",
+            shim_path.c_str(), std::strerror(errno));
     _exit(127);
   }
   LOGI("spawned parch-shim session pid=%d", static_cast<int>(pid));
@@ -227,8 +241,14 @@ void StartGpuHostLocked(const std::string& runtime_dir,
       slash == std::string::npos ? "." : shim_path.substr(0, slash);
   const std::string server = lib_dir + "/libvirgl_test_server.so";
   const std::string render_server = lib_dir + "/libvirgl_render_server.so";
-  if (access(server.c_str(), X_OK) != 0) {
-    LOGI("no Venus GPU host packaged (%s); software rendering", server.c_str());
+  if (access(server.c_str(), X_OK) != 0 ||
+      access(render_server.c_str(), X_OK) != 0) {
+    // Should not happen in release builds: the workflow fails if
+    // either binary is missing from the APK. Software rendering is
+    // the fallback, and it must be obvious in the log.
+    LOGE("Venus GPU host NOT packaged (server=%s render_server=%s); "
+         "falling back to SOFTWARE rendering",
+         server.c_str(), render_server.c_str());
     return;
   }
   const std::string socket_path = runtime_dir + "/venus.sock";
@@ -255,6 +275,8 @@ void StartGpuHostLocked(const std::string& runtime_dir,
     setenv("RENDER_SERVER_EXEC_PATH", render_server.c_str(), 1);
     execl(server.c_str(), server.c_str(), "--venus", "--socket-path",
           socket_path.c_str(), static_cast<char*>(nullptr));
+    dprintf(STDERR_FILENO, "tryparch: exec of Venus GPU host %s failed: %s\n",
+            server.c_str(), std::strerror(errno));
     _exit(127);
   }
   g_gpu_pid = pid;
@@ -270,8 +292,14 @@ void StartGpuHostLocked(const std::string& runtime_dir,
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
-  LOGI("Venus GPU host pid=%d socket=%s", static_cast<int>(pid),
-       socket_path.c_str());
+  if (access(socket_path.c_str(), F_OK) != 0) {
+    LOGE("Venus GPU host pid=%d did not create %s within 2s; guest "
+         "will software-render (see gpu-host.log)",
+         static_cast<int>(pid), socket_path.c_str());
+    return;
+  }
+  LOGI("Venus GPU host pid=%d socket=%s (GPU rendering via Zink)",
+       static_cast<int>(pid), socket_path.c_str());
 }
 
 void StopGpuHostLocked() {
@@ -385,8 +413,23 @@ Java_com_parchlinux_tryparch_MainActivity_nativeStart(
   }
 
   StartGpuHostLocked(runtime, shim);
+  g_session_exit_status = -1;
   g_session_pid = SpawnSessionLocked(runtime, rootfs, shim);
   if (g_session_pid <= 0) {
+    StopGpuHostLocked();
+    g_host->stop();
+    g_host.reset();
+    return JNI_FALSE;
+  }
+  // Grace check: an exec failure or an immediate seccomp refusal
+  // kills the shim within milliseconds. Report that as a failed
+  // start (session.log has the reason) instead of "running" forever
+  // behind a black surface.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  if (!SessionRunningLocked()) {
+    LOGE("parch-shim exited immediately, status=%d (see session.log)",
+         g_session_exit_status);
+    StopGpuHostLocked();
     g_host->stop();
     g_host.reset();
     return JNI_FALSE;
@@ -526,6 +569,23 @@ Java_com_parchlinux_tryparch_MainActivity_nativeStopSession(
     JNIEnv* /*env*/, jclass /*clazz*/) {
   std::lock_guard<std::mutex> lock(g_mutex);
   StopSessionLocked();
+}
+
+// MainActivity.nativeFramesPosted(): long
+JNIEXPORT jlong JNICALL
+Java_com_parchlinux_tryparch_MainActivity_nativeFramesPosted(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  return static_cast<jlong>(g_presenter.frames_posted());
+}
+
+// MainActivity.nativeSessionExitStatus(): int
+// waitpid status of the last exited session, or -1 if none/running.
+JNIEXPORT jint JNICALL
+Java_com_parchlinux_tryparch_MainActivity_nativeSessionExitStatus(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  SessionRunningLocked();  // reap + record status if it just exited
+  return g_session_exit_status;
 }
 
 // NativeZstd.nativeDecompressFile(String, String): Boolean

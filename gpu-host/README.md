@@ -12,12 +12,20 @@ today; AHardwareBuffer import is the remaining zero-copy step).
 ## How it is wired
 
 - `scripts/build-virglrenderer-android.sh` cross-builds
-  virglrenderer with the NDK
-  (`-Dvenus=true -Dvulkan-dload=true -Drender-server-worker=thread`)
-  and installs `libvirgl_test_server.so` +
-  `libvirgl_render_server.so` into
+  virglrenderer (pinned main commit; `-Dvrend=false` Venus-only
+  build does not exist in the 1.3.0 tag) with the NDK
+  (`-Dvenus=true -Dvrend=false -Ddefault_library=static
+  -Dvulkan-dload=true -Drender-server-worker=thread`) and installs
+  `libvirgl_test_server.so` + `libvirgl_render_server.so` into
   `app/src/main/jniLibs/arm64-v8a/`, so they are extracted to
-  `nativeLibraryDir` with the other native binaries.
+  `nativeLibraryDir` with the other native binaries. The static
+  link matters: without it `virgl_test_server` needs a separate
+  `libvirglrenderer.so` that was never packaged, and vrend's
+  libepoxy dependency does not exist for Android — together those
+  two are why earlier APKs shipped with no GPU host at all and
+  silently software-rendered. The binaries are gitignored build
+  outputs; the release workflow builds them as a required step
+  and fails if either is missing from the APK.
 - `jni_bridge.cpp` launches `libvirgl_test_server.so --venus
   --socket-path <files/run>/venus.sock` (with
   `RENDER_SERVER_EXEC_PATH` pointing at the render server) before
@@ -38,6 +46,13 @@ today; AHardwareBuffer import is the remaining zero-copy step).
 The host protocol, launcher, guest environment and build script
 are implemented and the dmabuf path is host-tested (smoke client
 presents memfd dmabuf frames). The virglrenderer Android binaries
-have **not** been built or run on a device in this environment
-yet, so Venus-on-Android remains unverified until the APK runs on
-real hardware. See `docs/STATUS.md`.
+now build locally and in the release workflow (aarch64, stripped,
+~2.6 MB each, depending only on bionic system libraries), but
+Venus-on-Android remains unverified until the APK runs on real
+hardware (first target: Poco X6 Pro, Dimensity 8300 Ultra,
+Mali-G615). Known risks there: Mali Vulkan driver quirks through
+Venus/Zink, wlroots GLES2 EGL setup in the nested backend, and
+linear-dmabuf presentation cost until AHardwareBuffer import
+lands. Renderer selection is logged on both sides
+(`gpu-host.log`, session log `gpu=venus/zink` vs the explicit
+software-rendering warnings). See `docs/STATUS.md`.

@@ -6,22 +6,37 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Choreographer
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
+import android.view.Gravity
 import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.progressindicator.LinearProgressIndicator
+import java.io.File
 import kotlin.math.roundToInt
 
 /**
@@ -40,6 +55,28 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var topInsetPx: Int = 0
     private var serviceStarted = false
     private var vsyncRunning = false
+
+    // Boot/status overlay: shown until the first frame is presented,
+    // and again as an error panel (with session.log tail) if the
+    // session dies or produces no frame. Without this a failed start
+    // is an eternal black screen with no diagnostics.
+    private lateinit var overlay: LinearLayout
+    private lateinit var overlayTitle: TextView
+    private lateinit var overlayStatus: TextView
+    private lateinit var overlayProgress: LinearProgressIndicator
+    private lateinit var overlayLogScroll: ScrollView
+    private lateinit var overlayLog: TextView
+    private lateinit var overlayButtons: LinearLayout
+    private val bootHandler = Handler(Looper.getMainLooper())
+    private var bootStartedAtMs = 0L
+    private var bootFrameBaseline = 0L
+    private var bootSawSessionPid = false
+    private var bootPolling = false
+    private var lastWidth = 0
+    private var lastHeight = 0
+    private var lastScale = 1
+    private var lastPerformanceMode = true
+    private var lastRefreshRateHz = 60
 
     // Feeds display vsync into the native host so frame callbacks
     // (phoc's cue to draw the next frame) align with the panel
@@ -67,7 +104,23 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         surfaceView = SurfaceView(this)
-        setContentView(surfaceView)
+        val root = FrameLayout(this)
+        root.addView(
+            surfaceView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        overlay = buildBootOverlay()
+        root.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        setContentView(root)
         surfaceView.holder.addCallback(this)
         surfaceView.isFocusable = true
         surfaceView.isFocusableInTouchMode = true
@@ -114,7 +167,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val scale = resources.displayMetrics.density.roundToInt().coerceIn(1, 4)
         val performanceMode = TryParchSettings.isPerformanceMode(this)
         val refreshRateHz = displayRefreshRateHz()
+        lastWidth = width
+        lastHeight = height
+        lastScale = scale
+        lastPerformanceMode = performanceMode
+        lastRefreshRateHz = refreshRateHz
         ensureServiceStarted(width, height, scale, performanceMode, refreshRateHz)
+        startBootPolling()
         nativeSetSurface(
             holder.surface, width, height, scale, performanceMode, refreshRateHz,
         )
@@ -142,6 +201,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        stopBootPolling()
         clipboardManager?.removePrimaryClipChangedListener(clipboardListener)
         if (instance === this) instance = null
         stopVsync()
@@ -149,6 +209,233 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             surfaceView.holder.removeCallback(this)
         }
         super.onDestroy()
+    }
+
+
+    // ------------------------------------------------------------------
+    // Boot/status overlay
+    // ------------------------------------------------------------------
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    private fun buildBootOverlay(): LinearLayout {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+            setBackgroundColor(Color.argb(242, 18, 18, 20))
+            isClickable = true // swallow touches meant for Phosh
+        }
+        overlayTitle = TextView(this).apply {
+            text = "Starting Parch…"
+            textSize = 26f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        }
+        column.addView(overlayTitle)
+        overlayStatus = TextView(this).apply {
+            text = "Starting session…"
+            textSize = 16f
+            setTextColor(Color.argb(255, 200, 200, 205))
+            setPadding(0, dp(12), 0, dp(16))
+        }
+        column.addView(overlayStatus)
+        overlayProgress = LinearProgressIndicator(this).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(6),
+            )
+        }
+        column.addView(overlayProgress)
+        overlayLog = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.argb(255, 170, 220, 170))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        overlayLogScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.argb(255, 8, 8, 10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(280),
+            ).apply { topMargin = dp(16) }
+            addView(overlayLog)
+        }
+        column.addView(overlayLogScroll)
+        overlayButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        overlayButtons.addView(overlayButton("Copy log") { copySessionLog() })
+        overlayButtons.addView(overlayButton("Restart session") { restartSession() })
+        overlayButtons.addView(overlayButton("Back to setup") { backToSetup() })
+        column.addView(overlayButtons)
+        return column
+    }
+
+    private fun overlayButton(label: String, onClick: () -> Unit): MaterialButton =
+        MaterialButton(this).apply {
+            text = label
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+            setOnClickListener { onClick() }
+        }
+
+    private fun startBootPolling() {
+        if (!::overlay.isInitialized) return
+        bootStartedAtMs = System.currentTimeMillis()
+        bootFrameBaseline = nativeFramesPosted()
+        bootSawSessionPid = false
+        overlay.visibility = View.VISIBLE
+        overlayTitle.text = "Starting Parch…"
+        overlayStatus.text = "Starting session…"
+        overlayProgress.visibility = View.VISIBLE
+        overlayLogScroll.visibility = View.GONE
+        overlayButtons.visibility = View.GONE
+        if (!bootPolling) {
+            bootPolling = true
+            bootHandler.post(bootPollRunnable)
+        }
+    }
+
+    private fun stopBootPolling() {
+        bootPolling = false
+        bootHandler.removeCallbacks(bootPollRunnable)
+    }
+
+    private val bootPollRunnable = object : Runnable {
+        override fun run() {
+            if (!bootPolling) return
+            if (pollBootState()) {
+                bootHandler.postDelayed(this, BOOT_POLL_MS)
+            } else {
+                bootPolling = false
+            }
+        }
+    }
+
+    /** Returns true while polling should continue. */
+    private fun pollBootState(): Boolean {
+        if (nativeFramesPosted() > bootFrameBaseline) {
+            overlay.visibility = View.GONE
+            return false
+        }
+        val elapsedMs = System.currentTimeMillis() - bootStartedAtMs
+        val pid = nativeSessionPid()
+        if (pid > 0) bootSawSessionPid = true
+        val sessionExited = pid <= 0 && (bootSawSessionPid || elapsedMs > 3_000)
+        when {
+            sessionExited -> showBootError(
+                "The Parch session exited before drawing anything" +
+                    exitStatusSuffix() +
+                    ". The end of the session log is below — copy it " +
+                    "and share it if you report this.",
+            )
+            elapsedMs > BOOT_TIMEOUT_MS -> showBootError(
+                "No picture from Phosh after ${BOOT_TIMEOUT_MS / 1000}s. " +
+                    "The session may still come up (this panel hides " +
+                    "itself if a frame arrives), or it may be stuck. " +
+                    "The end of the session log is below.",
+            )
+            pid > 0 -> overlayStatus.text =
+                "Session running (pid $pid), waiting for Phosh's " +
+                    "first frame… ${elapsedMs / 1000}s"
+            else -> overlayStatus.text = "Starting session… ${elapsedMs / 1000}s"
+        }
+        return true
+    }
+
+    private fun exitStatusSuffix(): String {
+        val status = nativeSessionExitStatus()
+        if (status < 0) return ""
+        // waitpid status: low 7 bits = signal, next byte = exit code.
+        val signal = status and 0x7f
+        return if (signal != 0) {
+            " (killed by signal $signal)"
+        } else {
+            " (exit code ${(status shr 8) and 0xff})"
+        }
+    }
+
+    private fun showBootError(message: String) {
+        overlay.visibility = View.VISIBLE
+        overlayTitle.text = "Parch didn't start"
+        overlayStatus.text = message
+        overlayProgress.visibility = View.GONE
+        overlayLog.text = sessionLogTail()
+        overlayLogScroll.visibility = View.VISIBLE
+        overlayButtons.visibility = View.VISIBLE
+        overlayLogScroll.post {
+            overlayLogScroll.fullScroll(View.FOCUS_DOWN)
+        }
+    }
+
+    private fun sessionLogFile(): File =
+        File(RootfsManager.runtimeDir(this), "session.log")
+
+    private fun sessionLogTail(maxBytes: Int = 64 * 1024): String {
+        val file = sessionLogFile()
+        if (!file.isFile) {
+            return "(no session log at ${file.absolutePath} — the " +
+                "session process never started)"
+        }
+        return try {
+            val length = file.length()
+            val skip = (length - maxBytes).coerceAtLeast(0)
+            file.inputStream().use { input ->
+                input.skip(skip)
+                val text = input.readBytes().toString(Charsets.UTF_8)
+                if (skip > 0) "…(truncated)…\n$text" else text
+            }.ifBlank { "(session log is empty)" }
+        } catch (e: Exception) {
+            "(could not read session log: ${e.message})"
+        }
+    }
+
+    private fun copySessionLog() {
+        val manager =
+            getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        manager.setPrimaryClip(
+            ClipData.newPlainText("tryparch session log", sessionLogTail()),
+        )
+        Toast.makeText(this, "Session log copied", Toast.LENGTH_LONG).show()
+    }
+
+    private fun restartSession() {
+        val intent = Intent(this, TryParchService::class.java).apply {
+            action = TryParchService.ACTION_RESTART
+            putExtra(TryParchService.EXTRA_WIDTH, lastWidth)
+            putExtra(TryParchService.EXTRA_HEIGHT, lastHeight)
+            putExtra(TryParchService.EXTRA_SCALE, lastScale)
+            putExtra(TryParchService.EXTRA_TOP_INSET_PX, topInsetPx)
+            putExtra(TryParchService.EXTRA_PERFORMANCE_MODE, lastPerformanceMode)
+            putExtra(TryParchService.EXTRA_REFRESH_RATE_HZ, lastRefreshRateHz)
+        }
+        ContextCompat.startForegroundService(this, intent)
+        serviceStarted = true
+        // Let the old session actually die before capturing the frame
+        // baseline, or its last posted frame would hide the overlay
+        // for the new session.
+        stopBootPolling()
+        overlay.visibility = View.VISIBLE
+        overlayTitle.text = "Restarting Parch…"
+        overlayStatus.text = "Stopping old session…"
+        overlayProgress.visibility = View.VISIBLE
+        overlayLogScroll.visibility = View.GONE
+        overlayButtons.visibility = View.GONE
+        bootHandler.postDelayed({ startBootPolling() }, 2_000)
+    }
+
+    private fun backToSetup() {
+        val intent = Intent(this, TryParchService::class.java).apply {
+            action = TryParchService.ACTION_STOP
+        }
+        ContextCompat.startForegroundService(this, intent)
+        startActivity(Intent(this, SetupWizardActivity::class.java))
+        finish()
     }
 
     private fun ensureServiceStarted(
@@ -286,6 +573,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     companion object {
         private const val REQUEST_POST_NOTIFICATIONS = 1001
+        private const val BOOT_POLL_MS = 500L
+        private const val BOOT_TIMEOUT_MS = 20_000L
 
         @Volatile
         private var instance: MainActivity? = null
@@ -392,6 +681,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         /** SIGTERM the session process group, escalating to SIGKILL. */
         @JvmStatic
         external fun nativeStopSession()
+
+        /** Frames posted to the surface so far (cumulative). */
+        @JvmStatic
+        external fun nativeFramesPosted(): Long
+
+        /** waitpid status of the last exited session, or -1. */
+        @JvmStatic
+        external fun nativeSessionExitStatus(): Int
 
         /**
          * Android KeyEvent -> Linux evdev KEY_* mapping for the keys a

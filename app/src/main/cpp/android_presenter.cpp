@@ -162,6 +162,7 @@ void AndroidPresenter::present_loop() {
       }
       dirty_ = false;
       frames_posted_++;
+      frames_posted_atomic_.fetch_add(1);
       post_ns_total_ += now_ns() - post_started_ns;
       maybe_log_stats_locked();
     }

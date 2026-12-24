@@ -83,7 +83,7 @@ object RootfsManager {
         connection.instanceFollowRedirects = true
         connection.connectTimeout = 30_000
         connection.readTimeout = 60_000
-        connection.setRequestProperty("User-Agent", "tryparch/0.3.0")
+        connection.setRequestProperty("User-Agent", "tryparch/0.3.1")
         if (existing > 0) {
             connection.setRequestProperty("Range", "bytes=$existing-")
         }
@@ -172,7 +172,10 @@ object RootfsManager {
         staging.mkdirs()
 
         val tarFile: File = if (isZstd(archive)) {
-            onProgress("Decompressing zstd…")
+            onProgress(
+                "Decompressing rootfs (${archive.length() / 1_000_000} MB)… " +
+                    "this can take a few minutes",
+            )
             val decompressed = File(context.cacheDir, "rootfs.tar")
             if (!NativeZstd.decompressFile(archive, decompressed)) {
                 throw IOException(
@@ -186,10 +189,26 @@ object RootfsManager {
             archive
         }
 
-        onProgress("Extracting rootfs…")
+        onProgress("Extracting rootfs… 0%")
+        val tarBytes = tarFile.length().coerceAtLeast(1)
+        var lastPercent = -1
         val stats = FileInputStream(tarFile).use { input ->
-            TarExtractor.extract(BufferedInputStream(input, 64 * 1024), staging)
+            TarExtractor.extract(
+                BufferedInputStream(input, 64 * 1024),
+                staging,
+            ) { consumedBytes, files ->
+                val percent = (consumedBytes * 100 / tarBytes)
+                    .toInt().coerceIn(0, 100)
+                if (percent != lastPercent) {
+                    lastPercent = percent
+                    onProgress(
+                        "Extracting rootfs… $percent% · " +
+                            "%,d files".format(files),
+                    )
+                }
+            }
         }
+        onProgress("Extracting rootfs… 100%")
         Log.i(TAG, "extracted $stats")
         onProgress("Extracted ${stats.files} files, ${stats.symlinks} symlinks")
 
@@ -302,14 +321,24 @@ object TarExtractor {
 
     private const val BLOCK = 512
 
+    /**
+     * [onProgress] receives (approx. archive bytes consumed, files
+     * extracted so far) periodically; used for the install percent.
+     */
     @Throws(IOException::class)
-    fun extract(input: InputStream, destDir: File): Stats {
+    fun extract(
+        input: InputStream,
+        destDir: File,
+        onProgress: (Long, Int) -> Unit = { _, _ -> },
+    ): Stats {
         val stats = Stats()
         val header = ByteArray(BLOCK)
         var pendingName: String? = null
         var pendingLink: String? = null
         var paxName: String? = null
         var paxLink: String? = null
+        var consumedBytes = 0L
+        var entriesSinceProgress = 0
 
         while (true) {
             if (!readFully(input, header)) break
@@ -328,6 +357,11 @@ object TarExtractor {
             paxLink = null
             pendingName = null
             pendingLink = null
+            consumedBytes += BLOCK + padded(size)
+            if (++entriesSinceProgress >= 1000) {
+                entriesSinceProgress = 0
+                onProgress(consumedBytes, stats.files)
+            }
 
             when (type) {
                 'L' -> pendingName = readEntryText(input, size)

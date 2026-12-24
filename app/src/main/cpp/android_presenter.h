@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -42,6 +43,10 @@ class AndroidPresenter {
   // duration of this call.
   void on_frame(const host::Frame& frame);
 
+  // Frames actually posted to the ANativeWindow (cumulative). The
+  // boot overlay uses this to detect the first presented frame.
+  uint64_t frames_posted() const { return frames_posted_atomic_.load(); }
+
  private:
   void present_loop();
   void maybe_log_stats_locked();
@@ -64,6 +69,7 @@ class AndroidPresenter {
   // Perf counters, logged every 300 posts.
   uint64_t frames_received_ = 0;
   uint64_t frames_posted_ = 0;
+  std::atomic<uint64_t> frames_posted_atomic_{0};
   uint64_t frames_coalesced_ = 0;
   uint64_t convert_ns_total_ = 0;
   uint64_t post_ns_total_ = 0;

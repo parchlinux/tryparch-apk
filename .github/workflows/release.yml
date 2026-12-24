@@ -94,12 +94,17 @@ jobs:
           export WORK="$HOME/prebuilt-work"
           scripts/build-prebuilts.sh
 
-      - name: Build Venus GPU host (optional)
+      # Required, not optional: without the Venus GPU host the APK
+      # silently software-renders Phosh (Pixman), which is the bug
+      # this step exists to prevent. Fail the release instead.
+      - name: Build Venus GPU host
         run: |
           export ANDROID_NDK="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
-          sudo apt-get install -y --no-install-recommends meson ninja-build
-          scripts/build-virglrenderer-android.sh "$HOME/virglrenderer-android" || \
-            echo "::warning::virglrenderer build failed; APK ships without GPU host"
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build python3-mako
+          scripts/build-virglrenderer-android.sh "$HOME/virglrenderer-android"
+          test -x app/src/main/jniLibs/arm64-v8a/libvirgl_test_server.so
+          test -x app/src/main/jniLibs/arm64-v8a/libvirgl_render_server.so
 
       - name: Build APK
         run: |
@@ -109,6 +114,17 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk \
             "dist/tryparch-${{ steps.version.outputs.version }}-debug.apk"
           ls -lh dist/
+          # The GPU host must be inside the APK, or the session
+          # falls back to software rendering on device.
+          for lib in libvirgl_test_server.so libvirgl_render_server.so; do
+            unzip -l app/build/outputs/apk/debug/app-debug.apk \
+              "lib/arm64-v8a/$lib" > /dev/null || {
+              echo "::error::$lib missing from APK; refusing to ship" \
+                "a software-rendering build"
+              exit 1
+            }
+          done
+          echo "Venus GPU host present in APK"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
