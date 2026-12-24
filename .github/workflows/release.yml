@@ -87,17 +87,33 @@ jobs:
           sdkmanager "platform-tools" "platforms;android-35" \
             "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
 
+      - name: Cache native prebuilts
+        id: cache-prebuilts
+        uses: actions/cache@v4
+        with:
+          path: ~/prebuilts/arm64-v8a
+          key: prebuilts-arm64-ndk27-${{ hashFiles('scripts/build-prebuilts.sh') }}
+
       - name: Build native prebuilts
+        if: steps.cache-prebuilts.outputs.cache-hit != 'true'
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           export PREFIX="$HOME/prebuilts/arm64-v8a"
           export WORK="$HOME/prebuilt-work"
           scripts/build-prebuilts.sh
 
+      - name: Cache Venus GPU host
+        id: cache-virgl
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/jniLibs/arm64-v8a
+          key: virgl-arm64-ndk27-${{ hashFiles('scripts/build-virglrenderer-android.sh') }}
+
       # Required, not optional: without the Venus GPU host the APK
       # silently software-renders Phosh (Pixman), which is the bug
       # this step exists to prevent. Fail the release instead.
       - name: Build Venus GPU host
+        if: steps.cache-virgl.outputs.cache-hit != 'true'
         run: |
           export ANDROID_NDK="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           sudo apt-get install -y --no-install-recommends \
@@ -105,6 +121,18 @@ jobs:
           scripts/build-virglrenderer-android.sh "$HOME/virglrenderer-android"
           test -x app/src/main/jniLibs/arm64-v8a/libvirgl_test_server.so
           test -x app/src/main/jniLibs/arm64-v8a/libvirgl_render_server.so
+
+      - name: Restore persistent debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
+            echo "Restored persistent debug keystore"
+          else
+            echo "No DEBUG_KEYSTORE_BASE64 secret set; using runner default debug keystore"
+          fi
 
       - name: Build APK
         run: |
