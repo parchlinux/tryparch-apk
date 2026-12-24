@@ -1866,11 +1866,17 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
                        : ::poll(&pfd, 1, 100);
     if (poll_result < 0) {
       if (errno == EINTR) continue;
+      std::fprintf(stderr,
+                   "[parch-shim] notif loop poll failed: %s\n",
+                   std::strerror(errno));
       restore_mask();
       return -1;
     }
     if (poll_result == 0) continue;  // timeout: re-check stop/ptrace
     if (pfd.revents & (POLLERR | POLLNVAL)) {
+      std::fprintf(stderr,
+                   "[parch-shim] notif loop poll revents=0x%x; exiting\n",
+                   static_cast<unsigned int>(pfd.revents));
       restore_mask();
       return 0;
     }
@@ -1878,14 +1884,24 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
 
     struct seccomp_notif req {};
     if (::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &req) != 0) {
-      if (errno == EINTR || errno == EAGAIN) continue;
-      // ENOENT/EINVAL here typically means the last guest process is
-      // gone; that is a clean end of session, not a supervisor error.
+      const int e = errno;
+      if (e == EINTR || e == EAGAIN) continue;
       if (config.ptrace_trap_guard) {
         drain_ptrace_events(config.initial_exec_pid, child_status, &root_reaped,
                             logged_sigsys);
-        if (root_reaped && child_reaped) *child_reaped = true;
+        if (root_reaped) {
+          if (child_reaped) *child_reaped = true;
+          restore_mask();
+          return 0;
+        }
+        // Per seccomp_unotify(2), ENOENT from NOTIF_RECV means a
+        // queued notification was aborted by a signal in a guest
+        // thread -- NOT that the session ended.
+        if (e == ENOENT) continue;
       }
+      std::fprintf(stderr,
+                   "[parch-shim] NOTIF_RECV failed: %s; exiting\n",
+                   std::strerror(e));
       restore_mask();
       return 0;
     }
