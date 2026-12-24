@@ -307,9 +307,17 @@ class Supervisor {
                  syscall_name(nr).c_str(), detail.c_str());
   }
 
+  int ioctl_retry(unsigned long request, void* arg) const {
+    int rc;
+    do {
+      rc = ::ioctl(listener_fd_, request, arg);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+  }
+
   bool id_valid(const struct seccomp_notif& req) const {
     __u64 id = req.id;
-    return ::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0;
+    return ioctl_retry(SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0;
   }
 
   void respond(struct seccomp_notif& req, long long val, int error,
@@ -322,7 +330,7 @@ class Supervisor {
     resp.flags = flags;
     // A failed SEND almost always means the guest exited meanwhile;
     // there is nobody left to report it to.
-    (void)::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+    (void)ioctl_retry(SECCOMP_IOCTL_NOTIF_SEND, &resp);
   }
 
   void respond_errno(struct seccomp_notif& req, int e) {
@@ -794,7 +802,7 @@ class Supervisor {
     addfd.srcfd = static_cast<__u32>(srcfd);
     addfd.newfd = static_cast<__u32>(guest_fd);
     addfd.newfd_flags = cloexec ? O_CLOEXEC : 0;
-    return ::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) >= 0;
+    return ioctl_retry(SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) >= 0;
   }
 
   void log_once(bool& flag, const std::string& message) {
@@ -816,7 +824,10 @@ class Supervisor {
                                        host_path)) {
       return respond_errno(req, e);
     }
-    const int host_fd = ::open(host_path.c_str(), flags, mode);
+    int host_fd;
+    do {
+      host_fd = ::open(host_path.c_str(), flags, mode);
+    } while (host_fd < 0 && errno == EINTR);
     if (host_fd < 0) {
       const int e = errno;
       log(pid, req.data.nr, guest_path + " -> " + host_path + " : " +
@@ -836,7 +847,7 @@ class Supervisor {
     addfd.newfd_flags = (flags & O_CLOEXEC) ? O_CLOEXEC : 0;
     // ADDFD+SEND atomically installs the fd in the guest and answers
     // the notification with it as the return value.
-    if (::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) < 0) {
+    if (ioctl_retry(SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) < 0) {
       int e = errno;
       ::close(host_fd);
       // Linux kernels through 6.1 (including Android 6.1 GKI) reject
@@ -847,10 +858,13 @@ class Supervisor {
         const int fallback_flags =
             O_RDONLY | (flags & (O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
                                  O_NONBLOCK));
-        const int rd_fd = ::open(host_path.c_str(), fallback_flags);
+        int rd_fd;
+        do {
+          rd_fd = ::open(host_path.c_str(), fallback_flags);
+        } while (rd_fd < 0 && errno == EINTR);
         if (rd_fd >= 0) {
           addfd.srcfd = static_cast<__u32>(rd_fd);
-          const int rc = ::ioctl(listener_fd_, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd);
+          const int rc = ioctl_retry(SECCOMP_IOCTL_NOTIF_ADDFD, &addfd);
           e = errno;
           ::close(rd_fd);
           if (rc >= 0) return;
