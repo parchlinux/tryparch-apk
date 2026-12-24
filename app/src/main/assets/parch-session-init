@@ -280,6 +280,12 @@ if command -v dbus-run-session >/dev/null 2>&1; then
         if command -v gsettings >/dev/null 2>&1; then
             gsettings set org.gnome.desktop.a11y.applications \
                 screen-keyboard-enabled true 2>/dev/null || true
+            # PAM/unix_chkpwd cannot verify passwords in an unprivileged
+            # Android sandbox, so start unlocked and disable auto-lock.
+            gsettings set org.gnome.desktop.screensaver \
+                lock-enabled false 2>/dev/null || true
+            gsettings set org.gnome.desktop.session \
+                idle-delay 0 2>/dev/null || true
         fi
         if command -v pipewire >/dev/null 2>&1; then
             pipewire &
@@ -297,9 +303,9 @@ if command -v dbus-run-session >/dev/null 2>&1; then
             /usr/local/bin/parch-audio-forwarder &
         fi
         if [ -n "${PARCH_PHOC_CONFIG}" ]; then
-            phoc -C "${PARCH_PHOC_CONFIG}" -E "${PHOSH_CMD}"
+            phoc -C "${PARCH_PHOC_CONFIG}" -E "${PHOSH_CMD} -U"
         else
-            phoc -E "${PHOSH_CMD}"
+            phoc -E "${PHOSH_CMD} -U"
         fi
         parch_status=$?
         echo "parch-session-init: phoc exited with status ${parch_status}" >&2
