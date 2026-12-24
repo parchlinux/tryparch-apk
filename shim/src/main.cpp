@@ -443,7 +443,7 @@ int main(int argc, char** argv) {
   // constructors or when SIGSYS is blocked.
   const unsigned long ptrace_opts =
       PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE |
-      PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
+      PTRACE_O_TRACEEXEC | PTRACE_O_TRACESECCOMP | PTRACE_O_EXITKILL;
   const bool ptrace_active =
       (::ptrace(PTRACE_SEIZE, child, nullptr,
                 reinterpret_cast<void*>(ptrace_opts)) == 0);

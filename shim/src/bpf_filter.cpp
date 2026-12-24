@@ -244,7 +244,21 @@ int install_seccomp_filter(std::string* error) {
   emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
   for (const auto& t : kTrapped) {
     emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, static_cast<std::uint32_t>(t.nr));
-    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_USER_NOTIF);
+    // execve/execveat use SECCOMP_RET_TRACE so the ptrace supervisor
+    // can transparently rewrite direct-syscall execs (e.g. Rust
+    // std::process::Command in glycin loaders, Go binaries, env -i)
+    // that bypass LD_PRELOAD.  Every other trapped syscall stays on
+    // USER_NOTIF, and everything else stays SECCOMP_RET_ALLOW.
+    const bool is_exec =
+#ifdef __NR_execve
+        t.nr == __NR_execve ||
+#endif
+#ifdef __NR_execveat
+        t.nr == __NR_execveat ||
+#endif
+        false;
+    emit(BPF_RET | BPF_K, 0, 0,
+         is_exec ? SECCOMP_RET_TRACE : SECCOMP_RET_USER_NOTIF);
   }
   emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
 

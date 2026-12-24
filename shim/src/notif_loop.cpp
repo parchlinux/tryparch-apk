@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "parch/bpf_filter.h"
+#include "parch/elf_exec.h"
 #include "parch/path_resolver.h"
 
 // pidfd syscalls (generic numbers, same on aarch64 and x86_64).
@@ -1709,6 +1710,10 @@ class Supervisor {
 #define SYS_SECCOMP 1
 #endif
 
+#ifndef PTRACE_EVENT_SECCOMP
+#define PTRACE_EVENT_SECCOMP 7
+#endif
+
 // Kernel ABI layout for aarch64 user_pt_regs (avoids glibc/bionic
 // header differences for PTRACE_GETREGSET / NT_PRSTATUS).
 #if defined(__aarch64__)
@@ -1719,6 +1724,272 @@ struct parch_aarch64_pt_regs {
   __u64 pstate;
 };
 #endif
+
+// Read/write guest memory during a PTRACE_EVENT_SECCOMP stop (opens
+// /proc/<pid>/mem directly so we never hit a stale cached fd across
+// execve).
+ssize_t ptrace_mem_read(pid_t pid, __u64 addr, void* buf, std::size_t len) {
+  const std::string path = "/proc/" + std::to_string(pid) + "/mem";
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    const ssize_t n = ::pread(fd, buf, len, static_cast<off_t>(addr));
+    ::close(fd);
+    if (n >= 0) return n;
+  }
+  struct iovec local { buf, len };
+  struct iovec remote { reinterpret_cast<void*>(static_cast<uintptr_t>(addr)),
+                        len };
+  return ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
+}
+
+bool ptrace_mem_write(pid_t pid, __u64 addr, const void* buf, std::size_t len) {
+  const std::string path = "/proc/" + std::to_string(pid) + "/mem";
+  const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+  if (fd >= 0) {
+    std::size_t done = 0;
+    bool ok = true;
+    while (done < len) {
+      const ssize_t n = ::pwrite(fd, static_cast<const char*>(buf) + done,
+                                 len - done, static_cast<off_t>(addr + done));
+      if (n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        ok = false;
+        break;
+      }
+      done += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+    if (ok) return true;
+  }
+  struct iovec local { const_cast<void*>(buf), len };
+  struct iovec remote { reinterpret_cast<void*>(static_cast<uintptr_t>(addr)),
+                        len };
+  return ::process_vm_writev(pid, &local, 1, &remote, 1, 0) ==
+         static_cast<ssize_t>(len);
+}
+
+bool ptrace_read_cstr(pid_t pid, __u64 addr, std::string& out) {
+  out.clear();
+  if (addr == 0) return false;
+  char chunk[256];
+  while (out.size() <= PATH_MAX * 2) {
+    const ssize_t n = ptrace_mem_read(pid, addr + out.size(), chunk,
+                                      sizeof(chunk));
+    if (n <= 0) {
+      char one = 0;
+      if (ptrace_mem_read(pid, addr + out.size(), &one, 1) != 1) return false;
+      if (one == '\0') return true;
+      out.push_back(one);
+      continue;
+    }
+    for (ssize_t i = 0; i < n; ++i) {
+      if (chunk[i] == '\0') return true;
+      out.push_back(chunk[i]);
+    }
+  }
+  return false;
+}
+
+bool ptrace_read_strvec(pid_t pid, __u64 arr_addr,
+                        std::vector<std::string>& out, std::size_t max_items) {
+  out.clear();
+  if (arr_addr == 0) return true;
+  for (std::size_t i = 0; i < max_items; ++i) {
+    __u64 ptr = 0;
+    if (ptrace_mem_read(pid, arr_addr + i * sizeof(ptr), &ptr, sizeof(ptr)) !=
+        static_cast<ssize_t>(sizeof(ptr))) {
+      return false;
+    }
+    if (ptr == 0) return true;
+    std::string s;
+    if (!ptrace_read_cstr(pid, ptr, s)) return false;
+    out.push_back(std::move(s));
+  }
+  return true;
+}
+
+// Rewrite a direct-syscall execve/execveat (one that bypassed
+// libparch_exec_preload.so, such as Rust std::process::Command in
+// glycin loaders) into a host ld-linux invocation by placing the new
+// argv/envp/strings below the guest's current stack pointer.
+void handle_exec_trace(pid_t pid, const NotifConfig& config,
+                       bool& initial_exec_used) {
+#if defined(__aarch64__)
+  parch_aarch64_pt_regs regs {};
+  struct iovec iov { &regs, sizeof(regs) };
+  if (::ptrace(PTRACE_GETREGSET, pid,
+               reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
+               &iov) != 0) {
+    return;
+  }
+  const int nr = static_cast<int>(regs.regs[8]);
+#ifdef __NR_execveat
+  const bool is_execveat = (nr == __NR_execveat);
+#else
+  const bool is_execveat = false;
+#endif
+  const __u64 path_addr = is_execveat ? regs.regs[1] : regs.regs[0];
+  const __u64 argv_addr = is_execveat ? regs.regs[2] : regs.regs[1];
+  const __u64 envp_addr = is_execveat ? regs.regs[3] : regs.regs[2];
+  const __u64 sp = regs.sp;
+#elif defined(__x86_64__)
+  struct user_regs_struct regs {};
+  struct iovec iov { &regs, sizeof(regs) };
+  if (::ptrace(PTRACE_GETREGSET, pid,
+               reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
+               &iov) != 0) {
+    return;
+  }
+  const int nr = static_cast<int>(regs.orig_rax);
+#ifdef __NR_execveat
+  const bool is_execveat = (nr == __NR_execveat);
+#else
+  const bool is_execveat = false;
+#endif
+  const __u64 path_addr = is_execveat ? regs.rsi : regs.rdi;
+  const __u64 argv_addr = is_execveat ? regs.rdx : regs.rsi;
+  const __u64 envp_addr = is_execveat ? regs.r10 : regs.rdx;
+  const __u64 sp = regs.rsp;
+#else
+#error "parch-shim supports aarch64 (Android guest) and x86_64 (host tests)"
+#endif
+
+  if (config.initial_exec_pid != 0 && pid == config.initial_exec_pid &&
+      !initial_exec_used) {
+    initial_exec_used = true;
+    return;
+  }
+
+  std::vector<std::string> env;
+  if (!ptrace_read_strvec(pid, envp_addr, env, 1024)) return;
+  for (const auto& e : env) {
+    if (e == "PARCH_EXEC_BYPASS=1") return;
+  }
+
+  std::string guest_path;
+  if (!ptrace_read_cstr(pid, path_addr, guest_path) || guest_path.empty()) {
+    return;
+  }
+  std::vector<std::string> guest_argv;
+  (void)ptrace_read_strvec(pid, argv_addr, guest_argv, 1024);
+
+  // Determine guest cwd from /proc/<pid>/cwd (best-effort).
+  std::string guest_cwd = "/";
+  char cwd_buf[PATH_MAX];
+  const ssize_t cwd_len =
+      ::readlink(("/proc/" + std::to_string(pid) + "/cwd").c_str(), cwd_buf,
+                 sizeof(cwd_buf) - 1);
+  if (cwd_len > 0) {
+    cwd_buf[cwd_len] = '\0';
+    guest_cwd = strip_rootfs_prefix(config.rootfs, cwd_buf);
+  }
+
+  auto planned =
+      plan_exec(config.rootfs, guest_path, guest_argv, env, guest_cwd);
+  if (!planned) {
+    if (config.verbose) {
+      std::fprintf(stderr,
+                   "[parch-shim] pid=%d trace-exec plan failed for %s: %s\n",
+                   static_cast<int>(pid), guest_path.c_str(),
+                   planned.error.c_str());
+    }
+    return;
+  }
+
+  // Ensure bypass marker is present; also restore PARCH_ROOTFS and
+  // LD_PRELOAD if the caller cleared env (e.g. glycin's env_clear()).
+  auto has_env_key = [&env](const std::string& key) {
+    const std::string prefix = key + "=";
+    for (const auto& e : env) {
+      if (e.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+  };
+  env.push_back("PARCH_EXEC_BYPASS=1");
+  if (!has_env_key("PARCH_ROOTFS")) {
+    env.push_back("PARCH_ROOTFS=" + config.rootfs);
+  }
+  if (!has_env_key("LD_PRELOAD") &&
+      ::access((config.rootfs + "/usr/lib/parch/libparch_exec_preload.so")
+                   .c_str(),
+               F_OK) == 0) {
+    env.push_back("LD_PRELOAD=/usr/lib/parch/libparch_exec_preload.so");
+  }
+
+  // Serialize into a single buffer written below guest sp (past the
+  // 128-byte red zone, 16-byte aligned).
+  const std::vector<std::string>& new_argv = planned.plan->host_argv;
+  const std::size_t ptr_table_size =
+      (new_argv.size() + 1 + env.size() + 1) * sizeof(__u64);
+  std::size_t str_size = planned.plan->host_executable.size() + 1;
+  for (const auto& a : new_argv) str_size += a.size() + 1;
+  for (const auto& e : env) str_size += e.size() + 1;
+  const std::size_t total = (ptr_table_size + str_size + 15) & ~std::size_t{15};
+  if (sp < total + 256 || total > 1024 * 1024) return;
+
+  const __u64 base = (sp - 128 - total) & ~__u64{15};
+  std::vector<char> blob(total, 0);
+  std::size_t str_off = ptr_table_size;
+  auto push_str = [&](const std::string& s) -> __u64 {
+    std::memcpy(blob.data() + str_off, s.c_str(), s.size() + 1);
+    const __u64 addr = base + str_off;
+    str_off += s.size() + 1;
+    return addr;
+  };
+  const __u64 new_path_addr = push_str(planned.plan->host_executable);
+  auto* ptrs = reinterpret_cast<__u64*>(blob.data());
+  std::size_t pidx = 0;
+  const __u64 new_argv_addr = base + pidx * sizeof(__u64);
+  for (const auto& a : new_argv) ptrs[pidx++] = push_str(a);
+  ptrs[pidx++] = 0;
+  const __u64 new_envp_addr = base + pidx * sizeof(__u64);
+  for (const auto& e : env) ptrs[pidx++] = push_str(e);
+  ptrs[pidx++] = 0;
+
+  if (!ptrace_mem_write(pid, base, blob.data(), blob.size())) {
+    if (config.verbose) {
+      std::fprintf(stderr,
+                   "[parch-shim] pid=%d trace-exec mem write failed for %s\n",
+                   static_cast<int>(pid), guest_path.c_str());
+    }
+    return;
+  }
+
+#if defined(__aarch64__)
+  if (is_execveat) {
+    regs.regs[0] = static_cast<__u64>(AT_FDCWD);
+    regs.regs[1] = new_path_addr;
+    regs.regs[2] = new_argv_addr;
+    regs.regs[3] = new_envp_addr;
+    regs.regs[4] = 0;
+  } else {
+    regs.regs[0] = new_path_addr;
+    regs.regs[1] = new_argv_addr;
+    regs.regs[2] = new_envp_addr;
+  }
+#elif defined(__x86_64__)
+  if (is_execveat) {
+    regs.rdi = static_cast<decltype(regs.rdi)>(AT_FDCWD);
+    regs.rsi = static_cast<decltype(regs.rsi)>(new_path_addr);
+    regs.rdx = static_cast<decltype(regs.rdx)>(new_argv_addr);
+    regs.r10 = static_cast<decltype(regs.r10)>(new_envp_addr);
+    regs.r8 = 0;
+  } else {
+    regs.rdi = static_cast<decltype(regs.rdi)>(new_path_addr);
+    regs.rsi = static_cast<decltype(regs.rsi)>(new_argv_addr);
+    regs.rdx = static_cast<decltype(regs.rdx)>(new_envp_addr);
+  }
+#endif
+  if (::ptrace(PTRACE_SETREGSET, pid,
+               reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
+               &iov) == 0 &&
+      config.verbose) {
+    std::fprintf(stderr,
+                 "[parch-shim] pid=%d trace-exec rewritten %s -> %s\n",
+                 static_cast<int>(pid), guest_path.c_str(),
+                 planned.plan->host_executable.c_str());
+  }
+}
 
 bool handle_sigsys_ptrace(pid_t pid, std::uint64_t logged[16]) {
   siginfo_t info {};
@@ -1773,8 +2044,10 @@ bool handle_sigsys_ptrace(pid_t pid, std::uint64_t logged[16]) {
 #endif
 }
 
-void drain_ptrace_events(pid_t root_pid, int* child_status, bool* child_reaped,
-                         std::uint64_t logged[16]) {
+void drain_ptrace_events(const NotifConfig& config, int* child_status,
+                         bool* child_reaped, std::uint64_t logged[16],
+                         bool& initial_exec_used) {
+  const pid_t root_pid = config.initial_exec_pid;
   while (true) {
     int status = 0;
     const pid_t pid = ::waitpid(-1, &status, __WALL | WNOHANG);
@@ -1794,7 +2067,10 @@ void drain_ptrace_events(pid_t root_pid, int* child_status, bool* child_reaped,
     if (WIFSTOPPED(status)) {
       const int sig = WSTOPSIG(status);
       const int event = (status >> 16) & 0xffff;
-      if (event != 0) {
+      if (event == PTRACE_EVENT_SECCOMP) {
+        handle_exec_trace(pid, config, initial_exec_used);
+        (void)::ptrace(PTRACE_CONT, pid, nullptr, nullptr);
+      } else if (event != 0) {
         // PTRACE_EVENT_FORK / VFORK / CLONE / EXEC / STOP / EXIT.
         (void)::ptrace(PTRACE_CONT, pid, nullptr, nullptr);
       } else if (sig == SIGSYS && handle_sigsys_ptrace(pid, logged)) {
@@ -1833,6 +2109,7 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
   std::uint64_t logged_sigsys[16] {};
   bool first_notification = true;
   bool root_reaped = false;
+  bool initial_exec_used = false;
   // Block SIGCHLD outside ppoll() so ptrace stops and sibling exits
   // never interrupt SECCOMP_IOCTL_NOTIF_ADDFD / SEND / open().
   sigset_t chld_mask {};
@@ -1847,8 +2124,8 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
   struct timespec poll_timeout { 0, 100 * 1000 * 1000 };
   while (true) {
     if (config.ptrace_trap_guard) {
-      drain_ptrace_events(config.initial_exec_pid, child_status, &root_reaped,
-                          logged_sigsys);
+      drain_ptrace_events(config, child_status, &root_reaped, logged_sigsys,
+                          initial_exec_used);
       if (root_reaped) {
         if (child_reaped) *child_reaped = true;
         restore_mask();
@@ -1892,8 +2169,8 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
                      static_cast<unsigned int>(pfd.revents));
       }
       if (config.ptrace_trap_guard) {
-        drain_ptrace_events(config.initial_exec_pid, child_status, &root_reaped,
-                            logged_sigsys);
+        drain_ptrace_events(config, child_status, &root_reaped, logged_sigsys,
+                            initial_exec_used);
         if (root_reaped) {
           if (child_reaped) *child_reaped = true;
           restore_mask();
@@ -1911,8 +2188,8 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
       const int e = errno;
       if (e == EINTR || e == EAGAIN) continue;
       if (config.ptrace_trap_guard) {
-        drain_ptrace_events(config.initial_exec_pid, child_status, &root_reaped,
-                            logged_sigsys);
+        drain_ptrace_events(config, child_status, &root_reaped, logged_sigsys,
+                            initial_exec_used);
         if (root_reaped) {
           if (child_reaped) *child_reaped = true;
           restore_mask();
