@@ -1363,8 +1363,12 @@ void WaylandHost::dispatch_touch(int action, int pointer_id, float x, float y,
     Impl* impl = impl_.get();
     impl->post([impl, action, pointer_id, x, y, time_ms] {
         if (!impl->focus) return;
-        wl_fixed_t fx = wl_fixed_from_double(x / impl->scale());
-        wl_fixed_t fy = wl_fixed_from_double(y / impl->scale());
+        // Wayland input coordinates are in surface-local units
+        // (buffer pixels / wl_surface.buffer_scale), not output scale.
+        const double surf_scale =
+            static_cast<double>(std::max(1, impl->focus->buffer_scale));
+        wl_fixed_t fx = wl_fixed_from_double(x / surf_scale);
+        wl_fixed_t fy = wl_fixed_from_double(y / surf_scale);
         for (wl_resource* touch : impl->touches) {
             switch (action) {
                 case 0:
@@ -1421,8 +1425,12 @@ void WaylandHost::dispatch_pointer(float x, float y, int button, bool pressed,
     Impl* impl = impl_.get();
     impl->post([impl, x, y, button, pressed, time_ms] {
         if (!impl->focus) return;
-        wl_fixed_t fx = wl_fixed_from_double(x / impl->scale());
-        wl_fixed_t fy = wl_fixed_from_double(y / impl->scale());
+        // Wayland input coordinates are in surface-local units
+        // (buffer pixels / wl_surface.buffer_scale), not output scale.
+        const double surf_scale =
+            static_cast<double>(std::max(1, impl->focus->buffer_scale));
+        wl_fixed_t fx = wl_fixed_from_double(x / surf_scale);
+        wl_fixed_t fy = wl_fixed_from_double(y / surf_scale);
         for (wl_resource* pointer : impl->pointers) {
             wl_pointer_send_enter(pointer, impl->next_serial(), impl->focus->resource,
                                   fx, fy);
