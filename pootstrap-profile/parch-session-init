@@ -50,6 +50,13 @@ export ADW_DISABLE_PORTAL="1"
 # gdk-pixbuf 2.44+ uses glycin loaders wrapped in bwrap, which fails
 # inside an unprivileged Android app sandbox (no user/mount namespaces).
 export GLYCIN_DISABLE_SANDBOX="i-know-the-risks"
+# GTK4/libadwaita apps (Settings, Console, Nautilus, Text Editor)
+# default to the Vulkan GSK renderer, which goes straight into
+# Venus/Mali and crashes on device. Force the OpenGL GSK renderer:
+# still GPU-accelerated via Zink in GPU mode, llvmpipe in software
+# mode, but no direct Vulkan path for apps. phoc compositing is
+# unaffected (wlroots GLES2).
+export GSK_RENDERER="${GSK_RENDERER:-gl}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-host}"
 export WLR_BACKENDS="wayland"
 export WLR_NO_HARDWARE_CURSORS="1"
@@ -105,6 +112,18 @@ if [ "${parch_renderer_mode}" = "gpu" ] && \
     unset MESA_LOADER_DRIVER_OVERRIDE
     export GALLIUM_DRIVER="zink"
     export WLR_RENDERER="gles2"
+    # wlroots' GLES2 autocreate otherwise demands a DRM render node
+    # (backend accepts DMA-BUFs -> open_drm_render_node), which does
+    # not exist inside an Android app: "Failed to find any DRM
+    # render node / Cannot create GLES2 renderer: no DRM FD
+    # available", then phoc segfaults on the null renderer (seen on
+    # Poco X6 Pro, exit 139). WLR_RENDERER_FORCE_SOFTWARE=1 makes
+    # autocreate proceed with drm_fd=-1, so GLES2 creates a
+    # surfaceless EGL context; with GALLIUM_DRIVER=zink that context
+    # is still GPU-rendered via Venus, not software. The name is
+    # about the DRM node, not the rendering device.
+    export WLR_RENDERER_FORCE_SOFTWARE="1"
+    export EGL_PLATFORM="${EGL_PLATFORM:-surfaceless}"
     # Lazy descriptors help Zink on tile-based mobile GPUs (Mali).
     export ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}"
     # Venus over the vtest socket served by the APK's
@@ -139,6 +158,8 @@ else
     unset VN_DEBUG
     unset VTEST_SOCKET_NAME
     unset VTEST_SOCKET
+    unset WLR_RENDERER_FORCE_SOFTWARE
+    unset EGL_PLATFORM
     export WLR_RENDERER="pixman"
     export LIBGL_ALWAYS_SOFTWARE="1"
     parch_gpu="pixman (software)"
@@ -428,6 +449,7 @@ parch_log "starting phoc + phosh (gpu=${parch_gpu}, display=${WAYLAND_DISPLAY})"
 # are started by the generated run-phosh script phoc -E runs; the
 # a11y screen-keyboard setting is enabled here so Phosh shows the
 # OSK on text-input focus.
+parch_run_session() {
 if command -v dbus-run-session >/dev/null 2>&1; then
     # shellcheck disable=SC2016 # $PHOC_CMD etc. expand in the inner sh
     dbus-run-session -- sh -c '
@@ -473,6 +495,24 @@ else
     else
         phoc -E "${parch_phosh}"
     fi
+    parch_status=$?
+fi
+return "${parch_status}"
+}
+
+parch_run_session
+parch_status=$?
+# GPU renderer creation can still fail on some drivers (phoc exits
+# 139 on a null wlroots renderer). Never leave the user on a black
+# screen for that: retry once with Pixman/software and say so.
+if [ "${parch_status}" -ne 0 ] && [ "${parch_gpu}" = "venus/zink" ]; then
+    parch_warn "GPU session failed (status ${parch_status}); retrying with Pixman software rendering"
+    unset GALLIUM_DRIVER VN_DEBUG VTEST_SOCKET_NAME VTEST_SOCKET
+    unset WLR_RENDERER_FORCE_SOFTWARE EGL_PLATFORM
+    export WLR_RENDERER="pixman"
+    export LIBGL_ALWAYS_SOFTWARE="1"
+    parch_gpu="pixman (software, GPU retry)"
+    parch_run_session
     parch_status=$?
 fi
 parch_log "session exited with status ${parch_status}"
