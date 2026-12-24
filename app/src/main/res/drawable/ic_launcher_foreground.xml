@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     Simple vector mark: a phone outline with a terminal prompt. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M38,18 h32 a6,6 0 0 1 6,6 v60 a6,6 0 0 1 -6,6 h-32 a6,6 0 0 1 -6,-6 v-60 a6,6 0 0 1 6,-6 z"
+        android:strokeWidth="4"
+        android:strokeColor="#FFFFFF" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M44,44 l10,8 l-10,8"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeColor="#7FD4A8" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M58,64 h12"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeColor="#7FD4A8" />
+</vector>

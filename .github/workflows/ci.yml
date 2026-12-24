@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-build-test:
+    name: Host build + unit tests (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libwayland-dev wayland-protocols libxkbcommon-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: parch-shim integration test
+        run: tests/integration_shim.sh build
+
+  aarch64-build-test:
+    # Native ARM64 runner: this is the architecture that actually ships
+    # in the APK and the aarch64 Arch/Parch rootfs, so build and test
+    # the shim/host there rather than cross-compiling blind.
+    name: Host build + unit tests (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libwayland-dev wayland-protocols libxkbcommon-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: parch-shim integration test
+        run: tests/integration_shim.sh build
+
+  shellcheck:
+    name: Shellcheck session init
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+      - name: Check parch-session-init
+        run: |
+          sh -n pootstrap-profile/parch-session-init
+          shellcheck -s sh pootstrap-profile/parch-session-init tests/*.sh scripts/package-source.sh
+          shellcheck -s bash scripts/setup-arch-aarch64.sh scripts/run-arch-phosh-test.sh scripts/build-rootfs.sh
+          pootstrap-profile/parch-session-init --check || \
+            echo "::notice::--check reports missing phoc/phosh on the CI runner, as expected"

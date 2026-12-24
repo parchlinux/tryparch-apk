@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# android-phosh package profile (built by scripts/build-rootfs.sh
+# from the Arch Linux ARM aarch64 tarball; see README.md here)
+#
+# Builds tryparch-rootfs-aarch64.tar.zst, the Parch GNU/Linux Mobile
+# rootfs that tryparch.apk unpacks into app-private storage (files/r)
+# and boots unrooted under parch-shim with phoc nested on the APK's
+# Wayland host (WLR_BACKENDS=wayland).
+#
+# This is deliberately NOT a bare-metal phone image:
+#   * No kernel, initramfs, firmware or modem/Wi-Fi daemons. Android's
+#     host kernel already drives the hardware, and guest processes share
+#     Android's network namespace, so networking just works.
+#   * No systemd as PID 1 (impossible unprivileged, no cgroups):
+#     parch-session-init (next to this file, installed to
+#     /usr/local/bin/parch-session-init) is the session supervisor.
+#   * That leanness is what brings the compressed image down to roughly
+#     650-850 MB instead of 1.8 GB+ for a full device image.
+#
+# Notes for the image build:
+#   * Install parch-session-init to /usr/local/bin/parch-session-init
+#     (mode 0755), parch-audio-forwarder to
+#     /usr/local/bin/parch-audio-forwarder (0755),
+#     pipewire-tryparch.conf to
+#     /etc/pipewire/pipewire.conf.d/tryparch.conf, and
+#     libparch_exec_preload.so to
+#     /usr/lib/parch/libparch_exec_preload.so.
+#   * Create user `parch` (uid/gid 1000) with home /home/parch, and the
+#     /run/user/1000 runtime directory skeleton.
+#   * pacman 7+: uncomment `DisableSandbox` in /etc/pacman.conf. The
+#     Landlock/seccomp download sandbox cannot work inside the
+#     parch-shim sandbox, and the rootfs is mounted at
+#     /data/data/com.parchlinux.tryparch/files/r so gpg-agent socket
+#     paths stay well under the 108-byte sun_path limit.
+#   * Publish SHA256SUMS next to the tarball; the setup wizard verifies
+#     the checksum before extracting.
+#   * Default root/parch password is 1234.
+#   * EMOJI CONFLICT: ttf-apple-emoji conflicts with noto-fonts-emoji
+#     (and ttf-symbola/ttf-joypixels/ttf-twemoji-color/
+#     ttf-whatsapp-emoji) and provides emoji-font. Never install
+#     noto-fonts-emoji; build-rootfs.sh pins it in pacman IgnorePkg.
+#   * Parch packages below are arch=any files pinned by URL in
+#     scripts/build-rootfs.sh (mirror.parchlinux.ir), installed with
+#     pacman -U in one transaction after their repo deps
+#     (lsb-release, opendesktop-fonts, ttf-baekmuk).
+
+[profile]
+name = "android-phosh"
+arch = "aarch64"
+compression = "zstd"
+zstd_level = 15
+
+[packages]
+include = [
+    "base",
+    "pacman",
+    "parch-branding",
+    "parch-emoji-ios",
+    "ttf-vazircode",
+    "ttf-vazirmatn",
+    "ttf-apple-emoji",
+    "lsb-release",
+    "opendesktop-fonts",
+    "ttf-baekmuk",
+    "phosh",
+    "phoc",
+    "squeekboard",
+    "gnome-session",
+    "dbus",
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber",
+    "socat",
+    "mesa",
+    "vulkan-virtio",
+    "gnome-console",
+    "nautilus",
+    "gnome-text-editor",
+    "gnome-calculator",
+    "epiphany",
+    "noto-fonts",
+    "ttf-dejavu",
+    "adwaita-fonts",
+    "sudo",
+]
+# noto-fonts-emoji is excluded on purpose: it conflicts with
+# ttf-apple-emoji (see header).
+exclude = [
+    "noto-fonts-emoji",
+    "linux-aarch64",
+    "linux-firmware",
+    "mkinitcpio",
+    "modemmanager",
+    "networkmanager",
+    "wpa_supplicant",
+]

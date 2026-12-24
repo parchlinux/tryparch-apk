@@ -1,0 +1,188 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# parch-session-init: session supervisor for tryparch.
+#
+# Installed in the rootfs as /usr/local/bin/parch-session-init and exec'd
+# by parch-shim as the root process of the Parch session. There is no
+# systemd PID 1 inside an unprivileged Android app, so this script sets
+# up the environment, a private D-Bus session bus and PipeWire, then
+# execs phoc (nested on the APK's Wayland host) hosting phosh.
+#
+# Usage:
+#   parch-session-init           start the Phosh session
+#   parch-session-init --check   print environment + tool availability
+#                                (used by tests; exits 1 if phoc/phosh
+#                                are missing)
+set -eu
+
+export HOME="${HOME:-/home/parch}"
+export USER="${USER:-parch}"
+export LOGNAME="${LOGNAME:-parch}"
+# Honour a preset XDG_RUNTIME_DIR (the Arch/aarch64 test harness and the
+# Android host may point it at the directory holding the wayland-host
+# socket); default to the canonical guest path, whose AF_UNIX sockets
+# parch-shim maps onto the host's files/run directory.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-Phosh:GNOME}"
+export XDG_SESSION_TYPE="wayland"
+export GDK_BACKEND="wayland"
+export QT_QPA_PLATFORM="wayland"
+export MOZ_ENABLE_WAYLAND="1"
+export SDL_VIDEODRIVER="wayland"
+export CLUTTER_BACKEND="wayland"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-host}"
+export WLR_BACKENDS="wayland"
+export WLR_NO_HARDWARE_CURSORS="1"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Arch/Parch packaging puts the shell at /usr/lib/phosh/phosh with only
+# phosh-session in PATH; other builds install phosh directly.
+if [ -n "${PHOSH_CMD:-}" ]; then
+    parch_phosh="${PHOSH_CMD}"
+elif command -v phosh >/dev/null 2>&1; then
+    parch_phosh="phosh"
+elif [ -x /usr/lib/phosh/phosh ]; then
+    parch_phosh="/usr/lib/phosh/phosh"
+else
+    parch_phosh="phosh"
+fi
+export PHOSH_CMD="${parch_phosh}"
+
+# GPU: Mesa Venus (Zink over the host gpu-host proxy) when its socket is
+# present, clean Pixman/software fallback otherwise. Venus is the v0.2
+# milestone; v0.1 always takes the fallback path on Android.
+if [ -S "${XDG_RUNTIME_DIR}/venus.sock" ] || \
+   { [ -n "${TRYPARCH_RUNTIME_DIR:-}" ] && [ -S "${TRYPARCH_RUNTIME_DIR}/venus.sock" ]; }; then
+    export MESA_LOADER_DRIVER_OVERRIDE="zink"
+    export GALLIUM_DRIVER="zink"
+    export WLR_RENDERER="gles2"
+    # Venus over the vtest socket served by the APK's
+    # virgl_test_server --venus (gpu-host).  VN_DEBUG=vtest selects
+    # the socket transport in guest Mesa's Venus driver.
+    export VN_DEBUG="vtest"
+    export VTEST_SOCKET_NAME="${XDG_RUNTIME_DIR}/venus.sock"
+    export VTEST_SOCKET="${XDG_RUNTIME_DIR}/venus.sock"
+    export VN_PERF="${VN_PERF:-no_fence_feedback}"
+    if [ -f /usr/share/vulkan/icd.d/virtio_icd.aarch64.json ]; then
+        export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/virtio_icd.aarch64.json"
+    elif [ -f /usr/share/vulkan/icd.d/virtio_icd.json ]; then
+        export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/virtio_icd.json"
+    fi
+    # Persistent Mesa shader cache in the guest home.
+    export MESA_SHADER_CACHE_DIR="${HOME}/.cache/mesa_shader_cache"
+    parch_gpu="venus/zink"
+else
+    export WLR_RENDERER="pixman"
+    export LIBGL_ALWAYS_SOFTWARE="1"
+    parch_gpu="pixman (software)"
+fi
+
+if [ "${1:-}" = "--check" ]; then
+    echo "parch-session-init --check"
+    echo "HOME=${HOME}"
+    echo "USER=${USER}"
+    echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}"
+    echo "XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP}"
+    echo "WAYLAND_DISPLAY=${WAYLAND_DISPLAY}"
+    echo "WLR_BACKENDS=${WLR_BACKENDS}"
+    echo "WLR_RENDERER=${WLR_RENDERER}"
+    echo "gpu=${parch_gpu}"
+    echo "TRYPARCH_WIDTH=${TRYPARCH_WIDTH:-} TRYPARCH_HEIGHT=${TRYPARCH_HEIGHT:-} TRYPARCH_SCALE=${TRYPARCH_SCALE:-}"
+    echo "arch=$(uname -m)"
+    status=0
+    for tool in phoc dbus-run-session pipewire pipewire-pulse squeekboard; do
+        if command -v "${tool}" >/dev/null 2>&1; then
+            echo "${tool}=$(command -v "${tool}")"
+        else
+            echo "${tool}=MISSING"
+            case "${tool}" in
+                phoc) status=1 ;;
+            esac
+        fi
+    done
+    if command -v "${parch_phosh}" >/dev/null 2>&1 || [ -x "${parch_phosh}" ]; then
+        echo "phosh=${parch_phosh}"
+    else
+        echo "phosh=MISSING (${parch_phosh})"
+        status=1
+    fi
+    if [ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+        echo "wayland_host_socket=present"
+    else
+        echo "wayland_host_socket=absent (${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY})"
+    fi
+    exit "${status}"
+fi
+
+mkdir -p "${XDG_RUNTIME_DIR}"
+chmod 700 "${XDG_RUNTIME_DIR}" || true
+mkdir -p "${HOME}" 2>/dev/null || true
+
+if [ ! -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+    echo "parch-session-init: warning: no Wayland host socket at" \
+        "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}; phoc will fail to connect" >&2
+fi
+
+# phoc output geometry: the wlroots Wayland backend defaults to
+# 1280x720 and phoc fixes the output mode from its config, so the
+# host display size must be written into a phoc.ini for WL-1.
+# The Android host sets TRYPARCH_WIDTH/HEIGHT/SCALE from the panel;
+# the Arch test harness sets them to the test geometry. Without them,
+# fall back to the packaged phosh phoc.ini when present.
+parch_phoc_config=""
+if [ -n "${TRYPARCH_WIDTH:-}" ] && [ -n "${TRYPARCH_HEIGHT:-}" ]; then
+    parch_phoc_config="${XDG_RUNTIME_DIR}/phoc.ini"
+    {
+        echo "[output:WL-1]"
+        echo "mode = ${TRYPARCH_WIDTH}x${TRYPARCH_HEIGHT}"
+        echo "scale = ${TRYPARCH_SCALE:-1}"
+    } > "${parch_phoc_config}"
+elif [ -f /etc/phosh/phoc.ini ]; then
+    parch_phoc_config="/etc/phosh/phoc.ini"
+elif [ -f /usr/share/phosh/phoc.ini ]; then
+    parch_phoc_config="/usr/share/phosh/phoc.ini"
+fi
+export PARCH_PHOC_CONFIG="${parch_phoc_config}"
+
+echo "parch-session-init: starting phoc + phosh (gpu=${parch_gpu}," \
+    "display=${WAYLAND_DISPLAY})" >&2
+
+# Private session bus, audio bridge daemons when present, then phoc.
+# squeekboard is D-Bus-activated by phosh as the on-screen keyboard;
+# enabling the a11y screen-keyboard setting makes that reliable.
+if command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- sh -c '
+        if command -v gsettings >/dev/null 2>&1; then
+            gsettings set org.gnome.desktop.a11y.applications \
+                screen-keyboard-enabled true 2>/dev/null || true
+        fi
+        if command -v pipewire >/dev/null 2>&1; then
+            pipewire &
+        fi
+        if command -v pipewire-pulse >/dev/null 2>&1; then
+            pipewire-pulse &
+        fi
+        if command -v wireplumber >/dev/null 2>&1; then
+            wireplumber &
+        fi
+        # PipeWire -> AAudio bridge forwarder (virtual sink monitor
+        # to the APK audio.sock).  Harmless if the socket is absent:
+        # it retries until the bridge appears.
+        if [ -x /usr/local/bin/parch-audio-forwarder ]; then
+            /usr/local/bin/parch-audio-forwarder &
+        fi
+        if [ -n "${PARCH_PHOC_CONFIG}" ]; then
+            exec phoc -C "${PARCH_PHOC_CONFIG}" -E "${PHOSH_CMD}"
+        else
+            exec phoc -E "${PHOSH_CMD}"
+        fi
+    '
+else
+    echo "parch-session-init: dbus-run-session missing, starting phoc directly" >&2
+    if [ -n "${parch_phoc_config}" ]; then
+        exec phoc -C "${parch_phoc_config}" -E "${parch_phosh}"
+    else
+        exec phoc -E "${parch_phosh}"
+    fi
+fi

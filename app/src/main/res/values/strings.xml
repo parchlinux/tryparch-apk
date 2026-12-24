@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="app_name">tryparch</string>
+    <string name="setup_title">tryparch setup</string>
+    <string name="notification_channel_name">Parch session</string>
+    <string name="notification_title">Parch Linux is running</string>
+    <string name="notification_text">Phosh session in the tryparch sandbox</string>
+    <string name="action_restart">Restart Phosh</string>
+    <string name="action_shutdown">Shut down</string>
+</resources>

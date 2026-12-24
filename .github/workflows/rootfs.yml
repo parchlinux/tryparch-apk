@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Rootfs (Parch aarch64)
+
+# Builds tryparch-rootfs-aarch64.tar.zst from the plain Arch Linux ARM
+# aarch64 tarball + android-phosh package set + Parch packages
+# (branding / iOS emoji / Vazir / Apple Color Emoji), via
+# scripts/build-rootfs.sh. Default root and parch password: 1234.
+#
+# Called by release.yml on every published release; can also be run
+# manually to get the rootfs as a workflow artifact without a release.
+# Note: ttf-apple-emoji conflicts with noto-fonts-emoji, so the build
+# script never installs Noto emoji and pins it in IgnorePkg.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Version being released (informational)"
+        required: false
+        type: string
+        default: "dev"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label (informational)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+jobs:
+  rootfs:
+    name: Build Parch aarch64 rootfs
+    # Native ARM64 runner: the guest is aarch64 (that is what runs on
+    # Android), so the chroot/pacman build needs no qemu emulation.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl tar zstd file
+
+      - name: Build rootfs
+        run: |
+          mkdir -p dist
+          sudo -E scripts/build-rootfs.sh \
+            "$PWD/dist/tryparch-rootfs-aarch64.tar.zst"
+          ls -lh dist/
+          sha256sum dist/tryparch-rootfs-aarch64.tar.zst
+
+      - name: Upload rootfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootfs
+          path: |
+            dist/tryparch-rootfs-aarch64.tar.zst
+            dist/tryparch-rootfs-aarch64.tar.zst.packages.txt
+          if-no-files-found: error
+          retention-days: 7

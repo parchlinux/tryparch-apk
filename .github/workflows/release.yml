@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Release
+
+# Runs when a GitHub Release is published: builds the APK (x86_64
+# runner, Android SDK/NDK) and the Parch aarch64 rootfs (native ARM64
+# runner, .github/workflows/rootfs.yml) in parallel, then attaches
+# APK + rootfs + source tarball + SHA256SUMS to that release.
+#
+# workflow_dispatch does the same for a given version and creates the
+# release if it does not exist yet.
+#
+# The APK is the debug-signed sideload build; a properly signed
+# release build needs a signing config + keystore secrets, which are
+# not wired up yet. The rootfs default root/parch password is 1234.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (without leading v)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    name: Build APK + source tarball
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            tag="${{ github.event.release.tag_name }}"
+            echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Host tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libwayland-dev wayland-protocols libxkbcommon-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Package source
+        run: |
+          mkdir -p dist
+          scripts/package-source.sh "${{ steps.version.outputs.version }}" dist
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" \
+            "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Build native prebuilts
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
+          export PREFIX="$HOME/prebuilts/arm64-v8a"
+          export WORK="$HOME/prebuilt-work"
+          scripts/build-prebuilts.sh
+
+      - name: Build Venus GPU host (optional)
+        run: |
+          export ANDROID_NDK="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
+          sudo apt-get install -y --no-install-recommends meson ninja-build
+          scripts/build-virglrenderer-android.sh "$HOME/virglrenderer-android" || \
+            echo "::warning::virglrenderer build failed; APK ships without GPU host"
+
+      - name: Build APK
+        run: |
+          export TRYPARCH_WAYLAND_PREBUILT_DIR="$HOME/prebuilts/arm64-v8a"
+          export TRYPARCH_ZSTD_PREBUILT_DIR="$HOME/prebuilts/arm64-v8a"
+          ./gradlew --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk \
+            "dist/tryparch-${{ steps.version.outputs.version }}-debug.apk"
+          ls -lh dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  rootfs:
+    name: Build Parch aarch64 rootfs
+    uses: ./.github/workflows/rootfs.yml
+    with:
+      version: ${{ github.event.release.tag_name || inputs.version }}
+
+  publish:
+    name: Publish APK + rootfs to release
+    needs: [apk, rootfs]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download APK + source
+        uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: dist
+
+      - name: Download rootfs
+        uses: actions/download-artifact@v4
+        with:
+          name: rootfs
+          path: dist
+
+      - name: Checksums
+        run: |
+          cd dist
+          ls -lh
+          sha256sum tryparch-*-debug.apk \
+            tryparch-*.tar.xz \
+            tryparch-rootfs-aarch64.tar.zst > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.apk.outputs.version }}
+          VERSION: ${{ needs.apk.outputs.version }}
+        run: |
+          # On a published release this just attaches the assets and
+          # keeps the notes the releaser wrote. On workflow_dispatch
+          # the release is created first if it does not exist yet.
+          # --clobber makes re-runs replace assets instead of failing.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "tryparch $VERSION" \
+              --generate-notes \
+              --notes "APK: tryparch-$VERSION-debug.apk (com.parchlinux.tryparch, arm64 sideload). Rootfs: tryparch-rootfs-aarch64.tar.zst (Parch Linux, Arch Linux ARM aarch64 + Phosh; default root/parch password: 1234). Note: ttf-apple-emoji conflicts with noto-fonts-emoji, so Noto emoji is intentionally not installed and is pinned in pacman IgnorePkg."
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release view "$TAG" --json assets \
+            --jq '.assets[] | "\(.name) \(.size)"'
