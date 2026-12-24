@@ -850,6 +850,10 @@ class Supervisor {
     if (ioctl_retry(SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) < 0) {
       int e = errno;
       ::close(host_fd);
+      // EINPROGRESS / ENOENT mean the notification is already handled,
+      // in progress, or cancelled (e.g. guest exited); never overwrite
+      // it with respond_errno.
+      if (e == EINPROGRESS || e == ENOENT) return;
       // Linux kernels through 6.1 (including Android 6.1 GKI) reject
       // O_PATH fds in SECCOMP_IOCTL_NOTIF_ADDFD.  Retry without O_PATH
       // using O_RDONLY so directory/metadata fds still succeed instead
@@ -867,7 +871,7 @@ class Supervisor {
           const int rc = ioctl_retry(SECCOMP_IOCTL_NOTIF_ADDFD, &addfd);
           e = errno;
           ::close(rd_fd);
-          if (rc >= 0) return;
+          if (rc >= 0 || e == EINPROGRESS || e == ENOENT) return;
         }
       }
       std::fprintf(stderr,
@@ -1829,27 +1833,47 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
   std::uint64_t logged_sigsys[16] {};
   bool first_notification = true;
   bool root_reaped = false;
+  // Block SIGCHLD outside ppoll() so ptrace stops and sibling exits
+  // never interrupt SECCOMP_IOCTL_NOTIF_ADDFD / SEND / open().
+  sigset_t chld_mask {};
+  sigset_t orig_mask {};
+  sigemptyset(&chld_mask);
+  sigaddset(&chld_mask, SIGCHLD);
+  const bool sigchld_masked =
+      (::sigprocmask(SIG_BLOCK, &chld_mask, &orig_mask) == 0);
+  auto restore_mask = [&]() {
+    if (sigchld_masked) (void)::sigprocmask(SIG_SETMASK, &orig_mask, nullptr);
+  };
+  struct timespec poll_timeout { 0, 100 * 1000 * 1000 };
   while (true) {
     if (config.ptrace_trap_guard) {
       drain_ptrace_events(config.initial_exec_pid, child_status, &root_reaped,
                           logged_sigsys);
       if (root_reaped) {
         if (child_reaped) *child_reaped = true;
+        restore_mask();
         return 0;
       }
     } else if (stop && stop->load(std::memory_order_relaxed)) {
+      restore_mask();
       return 0;
     }
     struct pollfd pfd {};
     pfd.fd = listener_fd;
     pfd.events = POLLIN;
-    const int poll_result = ::poll(&pfd, 1, 100);
+    const int poll_result =
+        sigchld_masked ? ::ppoll(&pfd, 1, &poll_timeout, &orig_mask)
+                       : ::poll(&pfd, 1, 100);
     if (poll_result < 0) {
       if (errno == EINTR) continue;
+      restore_mask();
       return -1;
     }
     if (poll_result == 0) continue;  // timeout: re-check stop/ptrace
-    if (pfd.revents & (POLLERR | POLLNVAL)) return 0;
+    if (pfd.revents & (POLLERR | POLLNVAL)) {
+      restore_mask();
+      return 0;
+    }
     if (!(pfd.revents & (POLLIN | POLLHUP))) continue;
 
     struct seccomp_notif req {};
@@ -1862,6 +1886,7 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
                             logged_sigsys);
         if (root_reaped && child_reaped) *child_reaped = true;
       }
+      restore_mask();
       return 0;
     }
     if (first_notification) {
