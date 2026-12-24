@@ -4,11 +4,12 @@
 // parch-shim CLI launcher.
 //
 //   parch-shim --rootfs DIR [--fake-root] [--cwd GUESTDIR] [--verbose]
-//              [--runtime-dir HOSTDIR] [--preload GUESTPATH]
-//              -- GUEST_CMD [ARGS...]
+//              [--runtime-dir HOSTDIR] [--runtime-guest-dir GUESTDIR]
+//              [--preload GUESTPATH] -- GUEST_CMD [ARGS...]
 //
 // --runtime-dir HOSTDIR (Android: <files>/run) backs the guest runtime
-// dir ($XDG_RUNTIME_DIR, default /run/user/1000) for every path
+// dir (--runtime-guest-dir, default /run/user/1000; exported to the
+// guest as $XDG_RUNTIME_DIR) for every path
 // syscall, so the host-created wayland-host socket and guest-created
 // D-Bus/PipeWire sockets share one coherent directory.  The directory
 // is created (mode 0700) if needed.  --preload PATH sets LD_PRELOAD to
@@ -130,7 +131,7 @@ void usage() {
   std::fprintf(stderr,
                "usage: parch-shim --rootfs DIR [--fake-root] "
                "[--cwd GUESTDIR] [--verbose] [--runtime-dir HOSTDIR] "
-               "[--shared-dir HOSTDIR] "
+               "[--runtime-guest-dir GUESTDIR] [--shared-dir HOSTDIR] "
                "[--preload GUESTPATH] -- GUEST_CMD [ARGS...]\n");
 }
 
@@ -139,6 +140,7 @@ void usage() {
 int main(int argc, char** argv) {
   std::string rootfs;
   std::string runtime_dir_arg;
+  std::string runtime_guest_dir = "/run/user/1000";
   std::string shared_dir_arg;
   std::string preload_arg;
   std::string guest_cwd = "/";
@@ -162,6 +164,10 @@ int main(int argc, char** argv) {
       runtime_dir_arg = argv[++i];
     } else if (arg.rfind("--runtime-dir=", 0) == 0) {
       runtime_dir_arg = arg.substr(14);
+    } else if (arg == "--runtime-guest-dir" && i + 1 < argc) {
+      runtime_guest_dir = argv[++i];
+    } else if (arg.rfind("--runtime-guest-dir=", 0) == 0) {
+      runtime_guest_dir = arg.substr(20);
     } else if (arg == "--shared-dir" && i + 1 < argc) {
       shared_dir_arg = argv[++i];
     } else if (arg.rfind("--shared-dir=", 0) == 0) {
@@ -252,12 +258,22 @@ int main(int argc, char** argv) {
     return {};
   };
   set_env("PARCH_ROOTFS", rootfs);
-  if (!runtime_dir.empty() && get_env("XDG_RUNTIME_DIR").empty())
-    set_env("XDG_RUNTIME_DIR", "/run/user/1000");
-  std::string runtime_guest_dir = get_env("XDG_RUNTIME_DIR");
-  if (runtime_guest_dir.empty() || runtime_guest_dir.front() != '/')
-    runtime_guest_dir = "/run/user/1000";
+  // The guest runtime dir spelling must never come from the host
+  // environment: on a host where $XDG_RUNTIME_DIR is e.g.
+  // /run/user/1001 (CI runner uid), inheriting it would map that
+  // prefix instead of the guest's /run/user/1000 and every runtime
+  // socket/file lookup would miss the host runtime dir.  The guest
+  // user is parch (uid 1000), so the default is fixed; callers that
+  // need another spelling pass --runtime-guest-dir explicitly.
+  if (runtime_guest_dir.empty() || runtime_guest_dir.front() != '/') {
+    std::fprintf(stderr,
+                 "parch-shim: --runtime-guest-dir must be an absolute "
+                 "guest path\n");
+    return 2;
+  }
   runtime_guest_dir = parch::shim::normalize_guest_path(runtime_guest_dir);
+  if (!runtime_dir.empty())
+    set_env("XDG_RUNTIME_DIR", runtime_guest_dir);
 
   std::vector<std::string> exact_passthrough;
   std::string preload;

@@ -162,9 +162,15 @@ check "relative open from guest-only cwd" "parch-ok" "$out"
 RUNTIME_DIR="$(mktemp -d /tmp/parch-integration-run-XXXXXX)"
 printf 'host-runtime-file\n' > "$RUNTIME_DIR/host-file"
 run_runtime() {
-    timeout 30 "$SHIM" --rootfs "$ROOTFS" --runtime-dir "$RUNTIME_DIR" \
+    # Host XDG_RUNTIME_DIR deliberately points elsewhere (GitHub
+    # runners use /run/user/1001): the guest runtime dir is fixed at
+    # /run/user/1000 and must not be inherited from the host env.
+    XDG_RUNTIME_DIR=/run/user/1001 timeout 30 "$SHIM" \
+        --rootfs "$ROOTFS" --runtime-dir "$RUNTIME_DIR" \
         --preload /usr/lib/parch/libparch_exec_preload.so -- "$@"
 }
+out="$(run_runtime /bin/sh -c 'echo "xdg=$XDG_RUNTIME_DIR"' 2>&1)"
+check "guest XDG_RUNTIME_DIR ignores host env" "xdg=/run/user/1000" "$out"
 out="$(run_runtime /bin/sh -c 'cat /run/user/1000/host-file; stat -c %s /run/user/1000/host-file; ls /run/user/1000' 2>&1)"
 check "guest cat of host runtime-dir file" "host-runtime-file" "$out"
 check "guest stat of host runtime-dir file" "18" "$out"
