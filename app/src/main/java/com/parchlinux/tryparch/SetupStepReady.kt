@@ -188,7 +188,12 @@ class SetupStepReady(private val host: SetupWizardActivity) : WizardStep(host) {
             ui.filledButton(wizard.getString(R.string.action_retry)) { runPreflight() },
         )
         box.addView(
-            ui.tonalButton(wizard.getString(R.string.action_copy_report)) { copyReport() },
+            ui.tonalButton(wizard.getString(R.string.action_launch)) {
+                wizard.launchMain()
+            },
+        )
+        box.addView(
+            ui.outlinedButton(wizard.getString(R.string.action_copy_report)) { copyReport() },
         )
         errorDetails = ui.collapsible(wizard.getString(R.string.ready_show_output)) { body ->
             technicalText = ui.text(
@@ -320,7 +325,7 @@ class SetupStepReady(private val host: SetupWizardActivity) : WizardStep(host) {
             try {
                 val runtimeDir = RootfsManager.ensureRuntimeDir(wizard)
                 val sharedDir = SharedFolderManager.sharedDir(wizard)
-                val process = ProcessBuilder(
+                val builder = ProcessBuilder(
                     RootfsManager.shimPath(wizard),
                     "--rootfs", RootfsManager.rootfsDir(wizard).absolutePath,
                     "--runtime-dir", runtimeDir.absolutePath,
@@ -333,7 +338,15 @@ class SetupStepReady(private val host: SetupWizardActivity) : WizardStep(host) {
                         "ls -ld /home/parch /run/user/1000; " +
                         "command -v phoc; ls -l /usr/lib/phosh/phosh; " +
                         "cat /etc/os-release | head -3",
-                ).redirectErrorStream(true).start()
+                ).redirectErrorStream(true)
+                builder.environment().apply {
+                    put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                    put("HOME", "/home/parch")
+                    put("USER", "parch")
+                    put("LOGNAME", "parch")
+                    put("XDG_RUNTIME_DIR", "/run/user/1000")
+                }
+                val process = builder.start()
                 val reader = thread(name = "tryparch-preflight-io") {
                     output = process.inputStream.bufferedReader().readText()
                 }
