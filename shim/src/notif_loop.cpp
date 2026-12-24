@@ -1873,14 +1873,38 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
       return -1;
     }
     if (poll_result == 0) continue;  // timeout: re-check stop/ptrace
-    if (pfd.revents & (POLLERR | POLLNVAL)) {
+    if (pfd.revents & POLLNVAL) {
       std::fprintf(stderr,
-                   "[parch-shim] notif loop poll revents=0x%x; exiting\n",
-                   static_cast<unsigned int>(pfd.revents));
+                   "[parch-shim] notif loop poll POLLNVAL; exiting\n");
       restore_mask();
       return 0;
     }
-    if (!(pfd.revents & (POLLIN | POLLHUP))) continue;
+    if ((pfd.revents & POLLERR) && !(pfd.revents & (POLLIN | POLLHUP))) {
+      // On Android Linux 6.1 GKI, seccomp_notify_poll can report
+      // POLLERR (0x8) while the guest tree is still alive.  Only exit
+      // once the root guest process has actually exited.
+      static bool logged_pollerr = false;
+      if (!logged_pollerr) {
+        logged_pollerr = true;
+        std::fprintf(stderr,
+                     "[parch-shim] notif loop poll revents=0x%x (ignoring "
+                     "while guest root is alive)\n",
+                     static_cast<unsigned int>(pfd.revents));
+      }
+      if (config.ptrace_trap_guard) {
+        drain_ptrace_events(config.initial_exec_pid, child_status, &root_reaped,
+                            logged_sigsys);
+        if (root_reaped) {
+          if (child_reaped) *child_reaped = true;
+          restore_mask();
+          return 0;
+        }
+      }
+      // Also attempt a non-blocking NOTIF_RECV below in case the poll
+      // event flags a pending/aborted notification.
+    } else if (!(pfd.revents & (POLLIN | POLLHUP))) {
+      continue;
+    }
 
     struct seccomp_notif req {};
     if (::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &req) != 0) {
@@ -1897,7 +1921,10 @@ int run_notif_loop(int listener_fd, const NotifConfig& config,
         // Per seccomp_unotify(2), ENOENT from NOTIF_RECV means a
         // queued notification was aborted by a signal in a guest
         // thread -- NOT that the session ended.
-        if (e == ENOENT) continue;
+        if (e == ENOENT) {
+          if (pfd.revents & POLLERR) ::usleep(1000);
+          continue;
+        }
       }
       std::fprintf(stderr,
                    "[parch-shim] NOTIF_RECV failed: %s; exiting\n",
