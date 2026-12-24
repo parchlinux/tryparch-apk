@@ -77,12 +77,13 @@ class SetupStepRootfs(private val host: SetupWizardActivity) : WizardStep(host) 
         val wrapper = LinearLayout(wizard).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val card = ui.card().apply {
-            setCardBackgroundColor(ui.color(R.color.status_success_container))
-            strokeColor = ui.color(R.color.status_success)
-            setPadding(ui.dp(18), ui.dp(18), ui.dp(18), ui.dp(16))
-        }
-        card.addView(
+        val (card, cardBody) = ui.cardColumn(
+            bgColorRes = R.color.status_success_container,
+            strokeColorRes = R.color.status_success,
+            padH = 18,
+            padV = 18,
+        )
+        cardBody.addView(
             ui.text(
                 wizard.getString(R.string.rootfs_installed_title),
                 18f,
@@ -90,7 +91,7 @@ class SetupStepRootfs(private val host: SetupWizardActivity) : WizardStep(host) 
                 bold = true,
             ),
         )
-        card.addView(
+        cardBody.addView(
             ui.text(
                 wizard.getString(R.string.rootfs_installed_desc),
                 15f,
@@ -116,21 +117,21 @@ class SetupStepRootfs(private val host: SetupWizardActivity) : WizardStep(host) 
             orientation = LinearLayout.VERTICAL
         }
 
-        val downloadCard = ui.card().apply {
-            setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16))
+        val (downloadCard, downloadBody) = ui.cardColumn()
+        downloadCard.apply {
             isClickable = true
             isFocusable = true
             contentDescription = wizard.getString(R.string.rootfs_download_title)
             setOnClickListener { startDownload() }
         }
-        downloadCard.addView(
+        downloadBody.addView(
             ui.text(
                 wizard.getString(R.string.rootfs_download_title),
                 17f,
                 bold = true,
             ),
         )
-        downloadCard.addView(
+        downloadBody.addView(
             ui.text(
                 wizard.getString(R.string.rootfs_download_desc),
                 14f,
@@ -144,24 +145,24 @@ class SetupStepRootfs(private val host: SetupWizardActivity) : WizardStep(host) 
             colorRes = R.color.md_theme_onSurfaceVariant,
             topMarginDp = 6,
         ).apply { visibility = View.GONE }
-        downloadCard.addView(sizeLabel)
+        downloadBody.addView(sizeLabel)
         wrapper.addView(downloadCard)
 
-        val pickCard = ui.card().apply {
-            setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16))
+        val (pickCard, pickBody) = ui.cardColumn()
+        pickCard.apply {
             isClickable = true
             isFocusable = true
             contentDescription = wizard.getString(R.string.rootfs_pick_title)
             setOnClickListener { wizard.launchRootfsPicker(useFileManager = false) }
         }
-        pickCard.addView(
+        pickBody.addView(
             ui.text(
                 wizard.getString(R.string.rootfs_pick_title),
                 17f,
                 bold = true,
             ),
         )
-        pickCard.addView(
+        pickBody.addView(
             ui.text(
                 wizard.getString(R.string.rootfs_pick_desc),
                 14f,

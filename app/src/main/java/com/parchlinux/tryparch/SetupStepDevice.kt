@@ -24,11 +24,10 @@ class SetupStepDevice(private val host: SetupWizardActivity) : WizardStep(host) 
         }
         column.addView(rows)
 
-        val errorCard = ui.card().apply {
-            setCardBackgroundColor(ui.color(R.color.status_error_container))
-            strokeColor = ui.color(R.color.status_error_container)
-            setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16))
-        }
+        val (errorCard, errorBodyBox) = ui.cardColumn(
+            bgColorRes = R.color.status_error_container,
+            strokeColorRes = R.color.status_error_container,
+        )
         val errorTitle = ui.text(
             wizard.getString(R.string.device_unsupported_title),
             17f,
@@ -41,8 +40,8 @@ class SetupStepDevice(private val host: SetupWizardActivity) : WizardStep(host) 
             colorRes = R.color.status_on_error_container,
             topMarginDp = 6,
         )
-        errorCard.addView(errorTitle)
-        errorCard.addView(errorBody)
+        errorBodyBox.addView(errorTitle)
+        errorBodyBox.addView(errorBody)
         unsupportedCard = LinearLayout(wizard).apply {
             orientation = LinearLayout.VERTICAL
             addView(errorCard, errorCard.layoutParams)

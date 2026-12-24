@@ -138,10 +138,8 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun section(titleRes: Int, fill: (LinearLayout) -> Unit): LinearLayout {
-        val card = ui.card().apply {
-            setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16))
-        }
-        card.addView(
+        val (card, cardBody) = ui.cardColumn()
+        cardBody.addView(
             ui.text(
                 getString(titleRes),
                 17f,
@@ -153,7 +151,7 @@ class SettingsActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
         fill(body)
-        card.addView(body)
+        cardBody.addView(body)
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(

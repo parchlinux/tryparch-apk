@@ -49,16 +49,14 @@ class SetupStepWelcome(private val host: SetupWizardActivity) : WizardStep(host)
         )
         column.addView(ui.spacer(20))
 
-        val card = ui.card().apply {
-            setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(12))
-        }
+        val (card, cardBody) = ui.cardColumn(padH = 18, padV = 16)
         val points = listOf(
             R.string.welcome_point_1,
             R.string.welcome_point_2,
             R.string.welcome_point_3,
         )
-        for (point in points) {
-            card.addView(
+        for ((idx, point) in points.withIndex()) {
+            cardBody.addView(
                 ui.statusRow(
                     "✓",
                     R.color.status_success,
@@ -68,7 +66,7 @@ class SetupStepWelcome(private val host: SetupWizardActivity) : WizardStep(host)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { topMargin = ui.dp(10) }
+                    ).apply { topMargin = if (idx == 0) 0 else ui.dp(10) }
                 },
             )
         }

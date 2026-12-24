@@ -24,23 +24,21 @@ class SetupStepPhantom(private val host: SetupWizardActivity) : WizardStep(host)
         val (scroll, column) = ui.scrollColumn()
         ui.headline(column, R.string.phantom_title, R.string.phantom_intro)
 
-        val card = ui.card().apply {
-            setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16))
-        }
+        val (card, cardBody) = ui.cardColumn()
         if (Build.VERSION.SDK_INT >= 33) {
-            card.addView(stepLine(ui, R.string.phantom_step_1))
-            card.addView(stepLine(ui, R.string.phantom_step_2, top = 10))
-            card.addView(stepLine(ui, R.string.phantom_step_3, top = 10))
-            card.addView(
+            cardBody.addView(stepLine(ui, R.string.phantom_step_1))
+            cardBody.addView(stepLine(ui, R.string.phantom_step_2, top = 10))
+            cardBody.addView(stepLine(ui, R.string.phantom_step_3, top = 10))
+            cardBody.addView(
                 ui.filledButton(wizard.getString(R.string.action_open_developer)) {
                     openDeveloperSettings()
                 },
             )
-            card.addView(
+            cardBody.addView(
                 ui.tonalButton(wizard.getString(R.string.action_done)) { markDone() },
             )
         } else {
-            card.addView(
+            cardBody.addView(
                 ui.text(wizard.getString(R.string.phantom_android12_intro), 15f),
             )
             val commandBox = TextView(wizard).apply {
@@ -56,14 +54,14 @@ class SetupStepPhantom(private val host: SetupWizardActivity) : WizardStep(host)
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { topMargin = ui.dp(12) }
             }
-            card.addView(commandBox)
-            card.addView(
+            cardBody.addView(commandBox)
+            cardBody.addView(
                 ui.tonalButton(wizard.getString(R.string.action_copy_command)) {
                     ui.copyToClipboard("tryparch adb", SetupWizardActivity.ADB_PHANTOM_COMMAND)
                     wizard.toast(wizard.getString(R.string.phantom_command_copied))
                 },
             )
-            card.addView(
+            cardBody.addView(
                 ui.tonalButton(wizard.getString(R.string.action_done)) { markDone() },
             )
         }

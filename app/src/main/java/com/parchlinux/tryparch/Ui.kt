@@ -114,6 +114,33 @@ class Ui(private val activity: AppCompatActivity) {
         ).apply { bottomMargin = dp(12) }
     }
 
+    /**
+     * MaterialCardView extends FrameLayout, so adding multiple children
+     * directly overlaps them. Always put card content inside the
+     * returned vertical LinearLayout.
+     */
+    fun cardColumn(
+        @ColorRes bgColorRes: Int = R.color.md_theme_surfaceContainerLow,
+        @ColorRes strokeColorRes: Int = R.color.md_theme_outlineVariant,
+        padH: Int = 18,
+        padV: Int = 16,
+    ): Pair<MaterialCardView, LinearLayout> {
+        val card = card().apply {
+            setCardBackgroundColor(color(bgColorRes))
+            strokeColor = color(strokeColorRes)
+            setContentPadding(dp(padH), dp(padV), dp(padH), dp(padV))
+        }
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        card.addView(body)
+        return card to body
+    }
+
     fun cardTitle(value: String, topMarginDp: Int = 0): TextView =
         text(value, 17f, bold = true, topMarginDp = topMarginDp)
 
@@ -252,17 +279,19 @@ class Ui(private val activity: AppCompatActivity) {
             )
         }
         labels.addView(text(title, 15f, bold = true))
-        labels.addView(
-            text(
-                detail,
-                13f,
-                colorRes = if (iconColorRes == R.color.status_success) {
-                    R.color.md_theme_onSurfaceVariant
-                } else {
-                    iconColorRes
-                },
-            ),
-        )
+        if (detail.isNotEmpty()) {
+            labels.addView(
+                text(
+                    detail,
+                    13f,
+                    colorRes = if (iconColorRes == R.color.status_success) {
+                        R.color.md_theme_onSurfaceVariant
+                    } else {
+                        iconColorRes
+                    },
+                ),
+            )
+        }
         row.addView(labels)
         return row
     }
