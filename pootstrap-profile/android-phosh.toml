@@ -96,6 +96,8 @@ include = [
     "xdg-user-dirs",
     "gvfs",
     "glib-networking",
+    "gnome-keyring",
+    "polkit-gnome",
     # Compatibility + on-device diagnostics (see build-rootfs.sh).
     "adwaita-icon-theme",
     "hicolor-icon-theme",

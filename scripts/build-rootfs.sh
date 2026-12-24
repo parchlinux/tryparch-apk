@@ -81,6 +81,9 @@ REPO_PACKAGES=(
     noto-fonts ttf-dejavu adwaita-fonts
     lsb-release opendesktop-fonts ttf-baekmuk
     sudo xdg-user-dirs gvfs glib-networking
+    # Session services gnome-session would autostart: secret service
+    # (Epiphany/passwords) + polkit authentication agent.
+    gnome-keyring polkit-gnome
     # Compatibility + diagnostics (all verified in Arch ARM repos):
     # icon themes/mime/desktop caches Phosh expects, CA certs for
     # epiphany/pacman HTTPS, strace + mesa/vulkan info for on-device

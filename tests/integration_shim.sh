@@ -532,5 +532,92 @@ EOF
         /tmp/parch-trap-wrapper /tmp/parch-seccomp-helper
 fi
 
+# --- app-launch regression: posix_spawn file-actions/setsid (GLib
+# g_spawn style), fork+exec, dbus-style double-fork, env-clear exec.
+# Phosh app launching uses all of these; each must work under the
+# ptrace/seccomp supervisor and log its exec decision.
+if command -v cc >/dev/null 2>&1; then
+    SPAWN_SRC="$(mktemp /tmp/parch-spawntest-XXXXXX.c)"
+    cat > "$SPAWN_SRC" <<'SPAWN_EOF'
+#define _GNU_SOURCE
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+extern char **environ;
+static void waitp(pid_t p) {
+    int st; while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+}
+int main(void) {
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, "/tmp/spawn-out.txt",
+                                     O_WRONLY|O_CREAT|O_TRUNC, 0644);
+    posix_spawnattr_t at; posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID);
+    char *a1[] = {"/bin/sh", "-c", "echo SPAWN_OK", NULL};
+    pid_t p; int r = posix_spawn(&p, "/bin/sh", &fa, &at, a1, environ);
+    if (r != 0) { printf("posix_spawn failed %d\n", r); return 1; }
+    waitp(p);
+    int fd = open("/tmp/spawn-out.txt", O_RDONLY);
+    char buf[128] = {0};
+    if (fd >= 0) { ssize_t n = read(fd, buf, 127); (void)n; close(fd); }
+    printf("spawn-out: %s", buf);
+    p = fork();
+    if (p == 0) { execl("/bin/sh", "/bin/sh", "-c",
+                        "echo FORKEXEC_OK", NULL); _exit(127); }
+    waitp(p);
+    p = fork();
+    if (p == 0) {
+        if (fork() == 0) {
+            setsid();
+            execl("/bin/sh", "/bin/sh", "-c",
+                  "echo DBLFORK_OK > /tmp/dbl.txt", NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    waitp(p);
+    for (int i = 0; i < 50 && access("/tmp/dbl.txt", F_OK) != 0; i++)
+        usleep(100000);
+    fd = open("/tmp/dbl.txt", O_RDONLY);
+    memset(buf, 0, sizeof(buf));
+    if (fd >= 0) { ssize_t n = read(fd, buf, 127); (void)n; close(fd); }
+    printf("dbl-out: %s", buf);
+    p = fork();
+    if (p == 0) {
+        char *e[] = {"PATH=/usr/bin:/bin", NULL};
+        char *a[] = {"/bin/sh", "-c",
+                     "echo ENVI_OK; /bin/cat /etc/parch-marker", NULL};
+        execve("/bin/sh", a, e);
+        _exit(127);
+    }
+    waitp(p);
+    printf("ALL_DONE\n");
+    return 0;
+}
+SPAWN_EOF
+    if cc -O1 -o /tmp/parch-spawntest "$SPAWN_SRC" 2>/dev/null; then
+        copy_with_libs /tmp/parch-spawntest /usr/bin/spawntest
+        out="$(run_guest /usr/bin/spawntest 2>&1)"
+        check "app launch: posix_spawn file-actions+setsid" \
+            "spawn-out: SPAWN_OK" "$out"
+        check "app launch: fork+exec" "FORKEXEC_OK" "$out"
+        check "app launch: dbus-style double-fork" \
+            "dbl-out: DBLFORK_OK" "$out"
+        check "app launch: env-clear exec" "ENVI_OK" "$out"
+        check "app launch: exec decisions logged" \
+            "preload-transformed" "$out"
+        check "app launch: completed" "ALL_DONE" "$out"
+    else
+        echo "FAIL: could not build spawntest helper"
+        FAIL=$((FAIL + 1))
+    fi
+    rm -f "$SPAWN_SRC" /tmp/parch-spawntest
+fi
+
 echo "integration_shim: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

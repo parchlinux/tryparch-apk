@@ -1820,6 +1820,10 @@ void handle_exec_trace(pid_t pid, const NotifConfig& config,
   if (::ptrace(PTRACE_GETREGSET, pid,
                reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
                &iov) != 0) {
+    std::fprintf(stderr,
+                 "[parch-shim] exec pid=%d DENIED GETREGSET failed "
+                 "errno=%s\n",
+                 static_cast<int>(pid), std::strerror(errno));
     return;
   }
   const int nr = static_cast<int>(regs.regs[8]);
@@ -1838,6 +1842,10 @@ void handle_exec_trace(pid_t pid, const NotifConfig& config,
   if (::ptrace(PTRACE_GETREGSET, pid,
                reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
                &iov) != 0) {
+    std::fprintf(stderr,
+                 "[parch-shim] exec pid=%d DENIED GETREGSET failed "
+                 "errno=%s\n",
+                 static_cast<int>(pid), std::strerror(errno));
     return;
   }
   const int nr = static_cast<int>(regs.orig_rax);
@@ -1857,17 +1865,38 @@ void handle_exec_trace(pid_t pid, const NotifConfig& config,
   if (config.initial_exec_pid != 0 && pid == config.initial_exec_pid &&
       !initial_exec_used) {
     initial_exec_used = true;
+    std::fprintf(stderr, "[parch-shim] exec pid=%d initial planned exec\n",
+                 static_cast<int>(pid));
     return;
   }
 
+  std::string guest_path;
+  const bool have_path =
+      ptrace_read_cstr(pid, path_addr, guest_path) && !guest_path.empty();
   std::vector<std::string> env;
-  if (!ptrace_read_strvec(pid, envp_addr, env, 1024)) return;
+  if (!ptrace_read_strvec(pid, envp_addr, env, 1024)) {
+    std::fprintf(stderr,
+                 "[parch-shim] exec pid=%d path=%s DENIED-UNREADABLE-ENV "
+                 "(exec proceeds unrewritten and will likely fail)\n",
+                 static_cast<int>(pid),
+                 have_path ? guest_path.c_str() : "(unreadable)");
+    return;
+  }
   for (const auto& e : env) {
-    if (e == "PARCH_EXEC_BYPASS=1") return;
+    if (e == "PARCH_EXEC_BYPASS=1") {
+      std::fprintf(stderr,
+                   "[parch-shim] exec pid=%d path=%s preload-transformed\n",
+                   static_cast<int>(pid),
+                   have_path ? guest_path.c_str() : "(unreadable)");
+      return;
+    }
   }
 
-  std::string guest_path;
-  if (!ptrace_read_cstr(pid, path_addr, guest_path) || guest_path.empty()) {
+  if (!have_path) {
+    std::fprintf(stderr,
+                 "[parch-shim] exec pid=%d DENIED-UNREADABLE-PATH "
+                 "(exec proceeds unrewritten and will likely fail)\n",
+                 static_cast<int>(pid));
     return;
   }
   std::vector<std::string> guest_argv;
@@ -1887,12 +1916,11 @@ void handle_exec_trace(pid_t pid, const NotifConfig& config,
   auto planned =
       plan_exec(config.rootfs, guest_path, guest_argv, env, guest_cwd);
   if (!planned) {
-    if (config.verbose) {
-      std::fprintf(stderr,
-                   "[parch-shim] pid=%d trace-exec plan failed for %s: %s\n",
-                   static_cast<int>(pid), guest_path.c_str(),
-                   planned.error.c_str());
-    }
+    std::fprintf(stderr,
+                 "[parch-shim] exec pid=%d path=%s DENIED plan failed: %s "
+                 "(exec proceeds unrewritten and will likely fail)\n",
+                 static_cast<int>(pid), guest_path.c_str(),
+                 planned.error.c_str());
     return;
   }
 
@@ -1947,11 +1975,11 @@ void handle_exec_trace(pid_t pid, const NotifConfig& config,
   ptrs[pidx++] = 0;
 
   if (!ptrace_mem_write(pid, base, blob.data(), blob.size())) {
-    if (config.verbose) {
-      std::fprintf(stderr,
-                   "[parch-shim] pid=%d trace-exec mem write failed for %s\n",
-                   static_cast<int>(pid), guest_path.c_str());
-    }
+    std::fprintf(stderr,
+                 "[parch-shim] exec pid=%d path=%s DENIED stack rewrite "
+                 "mem-write failed errno=%s\n",
+                 static_cast<int>(pid), guest_path.c_str(),
+                 std::strerror(errno));
     return;
   }
 
@@ -1982,12 +2010,17 @@ void handle_exec_trace(pid_t pid, const NotifConfig& config,
 #endif
   if (::ptrace(PTRACE_SETREGSET, pid,
                reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)),
-               &iov) == 0 &&
-      config.verbose) {
+               &iov) == 0) {
     std::fprintf(stderr,
-                 "[parch-shim] pid=%d trace-exec rewritten %s -> %s\n",
+                 "[parch-shim] exec pid=%d path=%s trace-rewritten -> %s\n",
                  static_cast<int>(pid), guest_path.c_str(),
                  planned.plan->host_executable.c_str());
+  } else {
+    std::fprintf(stderr,
+                 "[parch-shim] exec pid=%d path=%s DENIED SETREGSET "
+                 "failed errno=%s\n",
+                 static_cast<int>(pid), guest_path.c_str(),
+                 std::strerror(errno));
   }
 }
 
@@ -2058,6 +2091,15 @@ void drain_ptrace_events(const NotifConfig& config, int* child_status,
     if (pid == 0) break;
 
     if (WIFEXITED(status) || WIFSIGNALED(status)) {
+      if (WIFSIGNALED(status) && pid != root_pid) {
+        // App launches that die by signal (SIGSYS/SIGSEGV/SIGABRT)
+        // must be visible in session.log without --verbose.
+        std::fprintf(stderr,
+                     "[parch-shim] guest pid=%d terminated by signal %d "
+                     "(%s)\n",
+                     static_cast<int>(pid), WTERMSIG(status),
+                     ::strsignal(WTERMSIG(status)));
+      }
       if (pid == root_pid) {
         if (child_status) *child_status = status;
         if (child_reaped) *child_reaped = true;
