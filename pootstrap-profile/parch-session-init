@@ -50,6 +50,10 @@ export ADW_DISABLE_PORTAL="1"
 # gdk-pixbuf 2.44+ uses glycin loaders wrapped in bwrap, which fails
 # inside an unprivileged Android app sandbox (no user/mount namespaces).
 export GLYCIN_DISABLE_SANDBOX="i-know-the-risks"
+# Same for WebKitGTK: it aborts the whole app (Web) when bwrap cannot
+# start. The guest stays confined by the Android app sandbox, but web
+# content is no longer isolated from the rest of the guest.
+export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS="1"
 # GTK4/libadwaita apps (Settings, Console, Nautilus, Text Editor)
 # default to the Vulkan GSK renderer, which goes straight into
 # Venus/Mali and crashes on device. Force the OpenGL GSK renderer:
