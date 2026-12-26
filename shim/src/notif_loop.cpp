@@ -21,6 +21,7 @@
 #include <string>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -812,6 +813,34 @@ class Supervisor {
     std::fprintf(stderr, "[parch-shim] %s\n", message.c_str());
   }
 
+  // Android's SELinux policy denies apps /proc/stat, and libgtop
+  // abort()s the calling program without it (GNOME Console).  Hand out
+  // a well-formed file with the real CPU count and boot time but zero
+  // counters.  Returns an fd or -1.
+  static int open_synthetic_proc_stat() {
+    const int fd = static_cast<int>(
+        ::syscall(SYS_memfd_create, "proc-stat", MFD_CLOEXEC));
+    if (fd < 0) return -1;
+    const std::string zeros = " 0 0 0 0 0 0 0 0 0 0\n";
+    std::string text = "cpu " + zeros;
+    const long cpus = std::max(1L, ::sysconf(_SC_NPROCESSORS_CONF));
+    for (long i = 0; i < cpus; ++i)
+      text += "cpu" + std::to_string(i) + zeros;
+    struct timespec up {};
+    ::clock_gettime(CLOCK_BOOTTIME, &up);
+    text += "intr 0\nctxt 0\nbtime " +
+            std::to_string(static_cast<long long>(::time(nullptr)) -
+                           static_cast<long long>(up.tv_sec)) +
+            "\nprocesses 0\nprocs_running 1\nprocs_blocked 0\n";
+    if (::write(fd, text.data(), text.size()) !=
+            static_cast<ssize_t>(text.size()) ||
+        ::lseek(fd, 0, SEEK_SET) != 0) {
+      ::close(fd);
+      return -1;
+    }
+    return fd;
+  }
+
   // ---- syscall handlers --------------------------------------------------
 
   void handle_openat(struct seccomp_notif& req, pid_t pid, const __u64* args) {
@@ -829,6 +858,11 @@ class Supervisor {
     do {
       host_fd = ::open(host_path.c_str(), flags, mode);
     } while (host_fd < 0 && errno == EINTR);
+    if (host_fd < 0 && errno == EACCES && host_path == "/proc/stat" &&
+        (flags & O_ACCMODE) == O_RDONLY) {
+      host_fd = open_synthetic_proc_stat();
+      if (host_fd < 0) errno = EACCES;
+    }
     if (host_fd < 0) {
       const int e = errno;
       log(pid, req.data.nr, guest_path + " -> " + host_path + " : " +
