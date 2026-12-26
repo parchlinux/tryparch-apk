@@ -1406,9 +1406,9 @@ void WaylandHost::dispatch_key(int linux_keycode, bool pressed, uint32_t time_ms
             if (pressed) impl->mods_depressed |= mod;
             else impl->mods_depressed &= ~mod;
         }
-        uint32_t wayland_key = linux_keycode >= 8
-                                   ? static_cast<uint32_t>(linux_keycode - 8)
-                                   : static_cast<uint32_t>(linux_keycode);
+        // wl_keyboard.key carries the evdev code unchanged; clients add
+        // the offset of 8 themselves to get the xkb keycode.
+        const uint32_t wayland_key = static_cast<uint32_t>(linux_keycode);
         for (wl_resource* kb : impl->keyboards) {
             wl_keyboard_send_key(kb, impl->next_serial(), time_ms, wayland_key,
                                  pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
