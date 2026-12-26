@@ -56,6 +56,7 @@
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -108,6 +109,14 @@ bool file_exists(const std::string& path) {
   return ::access(path.c_str(), F_OK) == 0;
 }
 
+// Runs in the guest child after the seccomp filter is installed but
+// before the supervisor services it, so it must not issue any trapped
+// syscall: that would block the child forever while the parent waits
+// for this very message.  Hence the raw syscall instead of sendmsg():
+// on devices with ro.vendor.redirect_socket_calls=true (seen on a
+// Galaxy S24 Ultra), bionic routes sendmsg() through libnetd_client,
+// which first reads net.redirect_socket_calls.hooked, and the first
+// read of a property area is an openat() of /dev/__properties__/....
 int send_fd(int sock, int fd) {
   char byte = 'L';
   struct iovec iov { &byte, 1 };
@@ -123,7 +132,7 @@ int send_fd(int sock, int fd) {
   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
   std::memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
   msg.msg_controllen = cmsg->cmsg_len;
-  return ::sendmsg(sock, &msg, 0) < 0 ? -1 : 0;
+  return ::syscall(SYS_sendmsg, sock, &msg, 0) < 0 ? -1 : 0;
 }
 
 int recv_fd(int sock) {
@@ -380,6 +389,9 @@ int main(int argc, char** argv) {
                    guest_cwd.c_str(), std::strerror(errno));
       ::_exit(127);
     }
+    // From here until the ack below nobody services the filter: only
+    // untrapped syscalls, and no libc calls that may hide one (see
+    // send_fd).
     const int listener = parch::shim::install_seccomp_filter(&err);
     if (listener < 0) {
       std::fprintf(stderr, "parch-shim: %s\n", err.c_str());
