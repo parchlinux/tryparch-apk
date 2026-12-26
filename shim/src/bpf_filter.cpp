@@ -3,6 +3,7 @@
 
 #include "parch/bpf_filter.h"
 
+#include <asm/termbits.h>
 #include <asm/unistd.h>
 #include <cerrno>
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -193,6 +195,15 @@ constexpr TrappedSyscall kTrapped[] = {
 #endif
 };
 
+// ioctl is far too hot to trap as a whole, so only these request codes
+// are sent to the supervisor (see handle_termios2).
+constexpr std::uint32_t kTrappedIoctls[] = {
+    static_cast<std::uint32_t>(TCGETS2),
+    static_cast<std::uint32_t>(TCSETS2),
+    static_cast<std::uint32_t>(TCSETSW2),
+    static_cast<std::uint32_t>(TCSETSF2),
+};
+
 #if defined(__aarch64__)
 constexpr std::uint32_t kAuditArch = AUDIT_ARCH_AARCH64;
 #elif defined(__x86_64__)
@@ -214,6 +225,7 @@ std::string syscall_name(int nr) {
   for (const auto& t : kTrapped) {
     if (t.nr == nr) return t.name;
   }
+  if (nr == __NR_ioctl) return "ioctl";
   return "syscall_" + std::to_string(nr);
 }
 
@@ -225,6 +237,7 @@ int install_seccomp_filter(std::string* error) {
   //     (x32 syscall numbers carry __X32_SYSCALL_BIT; harmless on
   //     aarch64, whose numbers are all small)
   //   for each trapped nr: if equal -> USER_NOTIF
+  //   if nr == ioctl and the request is in kTrappedIoctls -> USER_NOTIF
   //   otherwise -> ALLOW
   std::vector<struct sock_filter> filter;
   auto emit = [&filter](std::uint16_t code, std::uint8_t jt, std::uint8_t jf,
@@ -259,6 +272,17 @@ int install_seccomp_filter(std::string* error) {
         false;
     emit(BPF_RET | BPF_K, 0, 0,
          is_exec ? SECCOMP_RET_TRACE : SECCOMP_RET_USER_NOTIF);
+  }
+  // The kernel only looks at the low 32 bits of an ioctl request; both
+  // supported architectures are little endian, so they come first.
+  constexpr std::uint8_t kIoctlCount =
+      sizeof(kTrappedIoctls) / sizeof(kTrappedIoctls[0]);
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 2 * kIoctlCount + 1, __NR_ioctl);
+  emit(BPF_LD | BPF_W | BPF_ABS, 0, 0,
+       static_cast<std::uint32_t>(offsetof(struct seccomp_data, args[1])));
+  for (const std::uint32_t request : kTrappedIoctls) {
+    emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, request);
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_USER_NOTIF);
   }
   emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
 

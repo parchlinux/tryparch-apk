@@ -5,8 +5,9 @@
 //
 // The filter is deliberately tiny: it checks the architecture, then
 // returns SECCOMP_RET_USER_NOTIF only for path-bearing, exec, AF_UNIX
-// socket and privilege-checking syscalls.  Everything else -- read,
-// write, mmap, futex, epoll, ioctl, sendmsg, clock_gettime, ... -- is
+// socket and privilege-checking syscalls, plus the four termios2 ioctl
+// requests.  Everything else -- read, write, mmap, futex, epoll, all
+// other ioctls, sendmsg, clock_gettime, ... -- is
 // SECCOMP_RET_ALLOW and runs directly on the host (Android) kernel at
 // native speed.  That split is the whole performance argument of the
 // design versus proot's ptrace-everything approach.
