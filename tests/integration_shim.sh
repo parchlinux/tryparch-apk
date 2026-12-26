@@ -619,5 +619,54 @@ SPAWN_EOF
     rm -f "$SPAWN_SRC" /tmp/parch-spawntest
 fi
 
+# --- terminals --------------------------------------------------------
+# isatty(), tcgetattr() and tcsetattr() in glibc 2.42+ use the termios2
+# ioctls, which the shim handles for the slave side.  Uses the raw
+# requests so the result does not depend on the libc version.
+if command -v cc >/dev/null 2>&1; then
+    TTY_DIR="$(mktemp -d /tmp/parch-ttytest-XXXXXX)"
+    cat > "$TTY_DIR/ttytest.c" <<'TTY_EOF'
+#include <asm/termbits.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+int main(void) {
+    int unlock = 0, n = -1, fds[2];
+    char path[32];
+    struct termios2 a, b;
+    fds[0] = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+    if (fds[0] < 0 || ioctl(fds[0], TIOCSPTLCK, &unlock) ||
+        ioctl(fds[0], TIOCGPTN, &n)) { perror("ptmx"); return 1; }
+    snprintf(path, sizeof(path), "/dev/pts/%d", n);
+    fds[1] = open(path, O_RDWR | O_NOCTTY);
+    if (fds[1] < 0) { perror(path); return 1; }
+    if (ioctl(fds[1], TCGETS2, &a)) { perror("TCGETS2"); return 1; }
+    printf("TTY_GET speed=%u\n", a.c_ospeed);
+    a.c_lflag &= ~ECHO;
+    a.c_cc[VMIN] = 7;
+    if (ioctl(fds[1], TCSETSW2, &a)) { perror("TCSETSW2"); return 1; }
+    /* Read back through the master: it is the same terminal. */
+    if (ioctl(fds[0], TCGETS2, &b)) { perror("master"); return 1; }
+    printf("TTY_SET echo=%d vmin=%d\n", !!(b.c_lflag & ECHO), b.c_cc[VMIN]);
+    n = open("/dev/null", O_RDWR);
+    printf("TTY_NULL %d\n", ioctl(n, TCGETS2, &b));
+    return 0;
+}
+TTY_EOF
+    if cc -O1 -o "$TTY_DIR/ttytest" "$TTY_DIR/ttytest.c"; then
+        copy_with_libs "$TTY_DIR/ttytest" /usr/bin/ttytest
+        out="$(run_guest /usr/bin/ttytest 2>&1)"
+        check "terminal: TCGETS2 on a pts" "TTY_GET speed=38400" "$out"
+        check "terminal: TCSETSW2 reaches the pts" \
+            "TTY_SET echo=0 vmin=7" "$out"
+        check "terminal: non-tty is still refused" "TTY_NULL -1" "$out"
+    else
+        echo "FAIL: could not build ttytest helper"
+        FAIL=$((FAIL + 1))
+    fi
+    rm -rf "$TTY_DIR"
+fi
+
 echo "integration_shim: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

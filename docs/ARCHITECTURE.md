@@ -13,6 +13,11 @@ the parts where the code had to make a concrete decision.
   host path and injected with `SECCOMP_IOCTL_NOTIF_ADDFD`; stat-family
   results are written back into guest memory. A path syscall is never
   continued with an untranslated guest path.
+- The only trapped `ioctl` requests are `TCGETS2`/`TCSETS2`/`TCSETSW2`/
+  `TCSETSF2`. glibc 2.42+ needs them for `isatty()` and
+  `tcsetattr()`, but Android's SELinux policy denies them on
+  `/dev/pts`, so the supervisor falls back to the older `TCGETS`
+  family.
 - Legacy non-`*at` syscalls (`open`, `readlink`, `mkdir`, …) are also
   trapped where the architecture has them (x86_64 host tests; aarch64
   does not define them). This was not theoretical: x86_64 glibc

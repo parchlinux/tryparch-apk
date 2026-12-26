@@ -4,6 +4,7 @@
 #include "parch/notif_loop.h"
 
 #include <algorithm>
+#include <asm/termbits.h>
 #include <asm/unistd.h>
 #include <atomic>
 #include <cerrno>
@@ -78,6 +79,7 @@ class Supervisor {
     const __u64* args = req.data.args;
 
     switch (nr) {
+      case __NR_ioctl: return handle_termios2(req, pid, args);
 #ifdef __NR_openat
       case __NR_openat: return handle_openat(req, pid, args);
 #endif
@@ -884,6 +886,97 @@ class Supervisor {
       return respond_errno(req, e);
     }
     ::close(host_fd);
+  }
+
+  // Speed in baud for the CBAUD bits of c_cflag.
+  static speed_t baud_from_cflag(tcflag_t cflag) {
+    static constexpr struct {
+      tcflag_t bits;
+      speed_t baud;
+    } kBauds[] = {
+        {B0, 0},           {B50, 50},         {B75, 75},
+        {B110, 110},       {B134, 134},       {B150, 150},
+        {B200, 200},       {B300, 300},       {B600, 600},
+        {B1200, 1200},     {B1800, 1800},     {B2400, 2400},
+        {B4800, 4800},     {B9600, 9600},     {B19200, 19200},
+        {B38400, 38400},   {B57600, 57600},   {B115200, 115200},
+        {B230400, 230400}, {B460800, 460800}, {B921600, 921600},
+    };
+    for (const auto& b : kBauds)
+      if ((cflag & CBAUD) == b.bits) return b.baud;
+    return 38400;  // the kernel's default for a new terminal
+  }
+
+  // TCGETS2 / TCSETS2 / TCSETSW2 / TCSETSF2.  glibc 2.42 and later use
+  // these for tcgetattr(), tcsetattr() and isatty(), but Android's
+  // SELinux policy only lets apps use the original TCGETS family on
+  // /dev/pts terminals.  The denial makes isatty() false, so shells
+  // start non-interactively: no prompt, line editing or job control.
+  // Do the operation here and fall back to the old requests on EACCES.
+  void handle_termios2(struct seccomp_notif& req, pid_t pid,
+                       const __u64* args) {
+    const int guest_fd = static_cast<int>(args[0]);
+    const auto request = static_cast<std::uint32_t>(args[1]);
+    const std::string fd_path = proc_fd_path(pid, guest_fd);
+
+    // Only the pts side is restricted, and only it can be reopened to
+    // reach the same terminal (reopening a master makes a new pty).
+    // Everything else runs unmodified in the guest.
+    struct stat st {};
+    if (::stat(fd_path.c_str(), &st) != 0 || !S_ISCHR(st.st_mode) ||
+        major(st.st_rdev) < 136 || major(st.st_rdev) > 143)
+      return respond_continue(req);
+    const int tty =
+        ::open(fd_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (tty < 0) return respond_continue(req);
+    if (!id_valid(req)) {
+      ::close(tty);
+      return;
+    }
+
+    struct termios2 t2 {};
+    struct termios t {};
+    int error = 0;
+    if (request == static_cast<std::uint32_t>(TCGETS2)) {
+      if (::ioctl(tty, TCGETS2, &t2) != 0) {
+        error = errno;
+        if (error == EACCES) {
+          error = ::ioctl(tty, TCGETS, &t) != 0 ? errno : 0;
+          t2.c_iflag = t.c_iflag;
+          t2.c_oflag = t.c_oflag;
+          t2.c_cflag = t.c_cflag;
+          t2.c_lflag = t.c_lflag;
+          t2.c_line = t.c_line;
+          std::memcpy(t2.c_cc, t.c_cc, sizeof(t2.c_cc));
+          t2.c_ospeed = baud_from_cflag(t.c_cflag);
+          // Input speed bits of 0 mean "same as output".
+          const tcflag_t in = (t.c_cflag >> IBSHIFT) & CBAUD;
+          t2.c_ispeed = in == 0 ? t2.c_ospeed : baud_from_cflag(in);
+        }
+      }
+      if (error == 0 && !write_guest(pid, args[2], &t2, sizeof(t2)))
+        error = EFAULT;
+    } else if (!read_guest(pid, args[2], &t2, sizeof(t2))) {
+      error = EFAULT;
+    } else if (::ioctl(tty, static_cast<int>(request), &t2) != 0) {
+      error = errno;
+      if (error == EACCES) {
+        t.c_iflag = t2.c_iflag;
+        t.c_oflag = t2.c_oflag;
+        t.c_cflag = t2.c_cflag;
+        t.c_lflag = t2.c_lflag;
+        t.c_line = t2.c_line;
+        std::memcpy(t.c_cc, t2.c_cc, sizeof(t.c_cc));
+        const int old_request =
+            request == static_cast<std::uint32_t>(TCSETS2)    ? TCSETS
+            : request == static_cast<std::uint32_t>(TCSETSW2) ? TCSETSW
+                                                              : TCSETSF;
+        error = ::ioctl(tty, old_request, &t) != 0 ? errno : 0;
+      }
+    }
+    ::close(tty);
+    if (error != 0) return respond_errno(req, error);
+    respond(req, 0, 0);
   }
 
   void handle_faccessat(struct seccomp_notif& req, pid_t pid,
