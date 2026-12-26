@@ -35,6 +35,9 @@ import json, sys
 stats = json.load(open(sys.argv[2]))
 print("stats:", stats)
 assert stats["frames"] >= 30, stats
+# The client draws at the configured size with buffer scale 1, like
+# wlroots' Wayland backend, so that must be the full render size.
+assert (stats["last_width"], stats["last_height"]) == (720, 1440), stats
 # Smoke client uses ABGR8888 and two partial damage rects whose
 # union is 240x330; the host must report both.
 assert stats["last_format"] == 0x34324241, stats
