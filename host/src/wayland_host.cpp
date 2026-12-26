@@ -1369,6 +1369,21 @@ void WaylandHost::dispatch_touch(int action, int pointer_id, float x, float y,
             static_cast<double>(std::max(1, impl->focus->buffer_scale));
         wl_fixed_t fx = wl_fixed_from_double(x / surf_scale);
         wl_fixed_t fy = wl_fixed_from_double(y / surf_scale);
+        // Phosh (GTK3) launches apps on touch-up, when GTK3 has already
+        // forgotten the touch serial, and falls back to the serial of
+        // the last key press for its xdg-activation token.  With touch
+        // input only that serial is 0, wlroots rejects the token, and
+        // every app sits behind its splash until Phosh's ~30 s startup
+        // timeout.  A key without a keysym gives it a valid serial.
+        if (action == 0 && pointer_id == 0) {
+            constexpr uint32_t kKeyUnknown = 240;  // evdev KEY_UNKNOWN
+            for (wl_resource* kb : impl->keyboards) {
+                wl_keyboard_send_key(kb, impl->next_serial(), time_ms, kKeyUnknown,
+                                     WL_KEYBOARD_KEY_STATE_PRESSED);
+                wl_keyboard_send_key(kb, impl->next_serial(), time_ms, kKeyUnknown,
+                                     WL_KEYBOARD_KEY_STATE_RELEASED);
+            }
+        }
         for (wl_resource* touch : impl->touches) {
             switch (action) {
                 case 0:
