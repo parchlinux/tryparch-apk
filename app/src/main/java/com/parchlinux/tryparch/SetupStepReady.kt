@@ -8,6 +8,7 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
@@ -347,8 +348,21 @@ class SetupStepReady(private val host: SetupWizardActivity) : WizardStep(host) {
                     put("XDG_RUNTIME_DIR", "/run/user/1000")
                 }
                 val process = builder.start()
+                val captured = StringBuffer()
                 val reader = thread(name = "tryparch-preflight-io") {
-                    output = process.inputStream.bufferedReader().readText()
+                    // On timeout destroyForcibly() closes the stream under
+                    // this blocked read, which then throws. Keep what was
+                    // read so far: it is the diagnostic the user needs.
+                    try {
+                        val input = process.inputStream.bufferedReader()
+                        val chunk = CharArray(4096)
+                        while (true) {
+                            val count = input.read(chunk)
+                            if (count < 0) break
+                            captured.append(chunk, 0, count)
+                        }
+                    } catch (_: IOException) {
+                    }
                 }
                 if (process.waitFor(15, TimeUnit.SECONDS)) {
                     exitCode = process.exitValue()
@@ -358,6 +372,7 @@ class SetupStepReady(private val host: SetupWizardActivity) : WizardStep(host) {
                     process.waitFor(2, TimeUnit.SECONDS)
                 }
                 reader.join(2000)
+                output = captured.toString()
             } catch (e: Exception) {
                 output += "\n[preflight spawn failed: ${e.javaClass.simpleName}: ${e.message}]"
             }
