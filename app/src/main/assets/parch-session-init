@@ -50,6 +50,10 @@ export ADW_DISABLE_PORTAL="1"
 # gdk-pixbuf 2.44+ uses glycin loaders wrapped in bwrap, which fails
 # inside an unprivileged Android app sandbox (no user/mount namespaces).
 export GLYCIN_DISABLE_SANDBOX="i-know-the-risks"
+# Same for WebKitGTK: it aborts the whole app (Web) when bwrap cannot
+# start. The guest stays confined by the Android app sandbox, but web
+# content is no longer isolated from the rest of the guest.
+export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS="1"
 # GTK4/libadwaita apps (Settings, Console, Nautilus, Text Editor)
 # default to the Vulkan GSK renderer, which goes straight into
 # Venus/Mali and crashes on device. Force the OpenGL GSK renderer:
@@ -500,6 +504,50 @@ fi
 return "${parch_status}"
 }
 
+# There is no system D-Bus in the guest, and some clients treat a
+# missing bus as fatal: GNOME Settings aborts at startup because its
+# NetworkManager client cannot be created. Provide a private, empty
+# system bus so they see "service not available" instead. No service
+# directories: activation needs a setuid helper, which cannot work here.
+parch_system_bus_pid=""
+if command -v dbus-daemon >/dev/null 2>&1; then
+    parch_bus_socket="${XDG_RUNTIME_DIR}/system_bus_socket"
+    parch_bus_config="${XDG_RUNTIME_DIR}/system-bus.conf"
+    rm -f "${parch_bus_socket}" 2>/dev/null || true
+    if cat > "${parch_bus_config}" 2>/dev/null <<PARCH_BUS_EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=${parch_bus_socket}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+    <allow user="*"/>
+  </policy>
+</busconfig>
+PARCH_BUS_EOF
+    then
+        dbus-daemon --config-file="${parch_bus_config}" --nofork --nopidfile &
+        parch_system_bus_pid=$!
+        parch_wait=0
+        while [ ! -S "${parch_bus_socket}" ] && [ "${parch_wait}" -lt 20 ]; do
+            sleep 0.1
+            parch_wait=$((parch_wait + 1))
+        done
+        if [ -S "${parch_bus_socket}" ]; then
+            export DBUS_SYSTEM_BUS_ADDRESS="unix:path=${parch_bus_socket}"
+            parch_log "private system bus at ${parch_bus_socket}"
+        else
+            parch_warn "private system bus did not start; Settings may crash"
+        fi
+    else
+        parch_warn "cannot write ${parch_bus_config}; no system bus"
+    fi
+fi
+
 parch_run_session
 parch_status=$?
 # GPU renderer creation can still fail on some drivers (phoc exits
@@ -514,6 +562,9 @@ if [ "${parch_status}" -ne 0 ] && [ "${parch_gpu}" = "venus/zink" ]; then
     parch_gpu="pixman (software, GPU retry)"
     parch_run_session
     parch_status=$?
+fi
+if [ -n "${parch_system_bus_pid}" ]; then
+    kill "${parch_system_bus_pid}" 2>/dev/null || true
 fi
 parch_log "session exited with status ${parch_status}"
 exit "${parch_status}"
