@@ -145,6 +145,10 @@
     <string name="boot_error_exited">نشست پیش از نمایش تصویر متوقف شد (کد %1$d).</string>
     <string name="boot_error_exited_unknown">نشست پیش از نمایش تصویر متوقف شد.</string>
     <string name="boot_error_timeout">بعد از ۲۰ ثانیه تصویری نمایش داده نشد. ممکن است نشست هنوز در حال شروع باشد یا متوقف شده باشد.</string>
+    <string name="session_stopped_title">Parch Linux متوقف شد</string>
+    <string name="session_stopped_normal">نشست دسکتاپ پایان یافت.</string>
+    <string name="session_stopped_code">نشست دسکتاپ به‌طور غیرمنتظره پایان یافت (کد %1$d).</string>
+    <string name="session_stopped_killed">نشست دسکتاپ به اجبار بسته شد. اندروید وقتی این کار را می‌کند که یک برنامه پردازش‌های پس‌زمینه زیادی داشته باشد. برای جلوگیری از آن، گزینه «Disable child process restrictions» را در تنظیمات توسعه‌دهنده روشن کنید.</string>
     <string name="boot_technical_report">مشاهده گزارش فنی</string>
     <string name="boot_hide_report">بستن گزارش فنی</string>
     <string name="boot_compatible">اجرا در حالت سازگار (بدون GPU)</string>

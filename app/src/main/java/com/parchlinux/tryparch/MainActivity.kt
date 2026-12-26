@@ -426,6 +426,48 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun stopBootPolling() {
         bootPolling = false
         bootHandler.removeCallbacks(bootPollRunnable)
+        bootHandler.removeCallbacks(sessionWatchRunnable)
+    }
+
+    /**
+     * Runs from the first frame on. When the session process dies later
+     * (Android's phantom process killer, a crash, logging out), the
+     * SurfaceView keeps showing the last frame, which looks like a hung
+     * desktop; show the error panel instead. If the service starts a new
+     * session on its own, go back to boot polling.
+     */
+    private val sessionWatchRunnable = object : Runnable {
+        override fun run() {
+            val alive = nativeSessionPid() > 0
+            if (alive && bootErrorShown) {
+                startBootPolling()
+                return
+            }
+            if (!alive) showSessionStopped()
+            bootHandler.postDelayed(this, SESSION_WATCH_MS)
+        }
+    }
+
+    private fun startSessionWatch() {
+        bootHandler.removeCallbacks(sessionWatchRunnable)
+        bootHandler.postDelayed(sessionWatchRunnable, SESSION_WATCH_MS)
+    }
+
+    private fun showSessionStopped() {
+        // waitpid status: the shim itself can be killed, or it reports a
+        // killed session as 128 + signal. -1 means stopped on purpose.
+        val status = nativeSessionExitStatus()
+        val code = when {
+            status < 0 -> 0
+            status and 0x7f != 0 -> 128 + (status and 0x7f)
+            else -> (status shr 8) and 0xff
+        }
+        val message = when (code) {
+            0 -> getString(R.string.session_stopped_normal)
+            128 + 9 -> getString(R.string.session_stopped_killed)
+            else -> getString(R.string.session_stopped_code, code)
+        }
+        showBootError(message, R.string.session_stopped_title)
     }
 
     private val bootPollRunnable = object : Runnable {
@@ -442,7 +484,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     /** Returns true while polling should continue. */
     private fun pollBootState(): Boolean {
         if (nativeFramesPosted() > bootFrameBaseline) {
+            bootErrorShown = false
             hideBootOverlay()
+            startSessionWatch()
             return false
         }
         if (bootErrorShown) return true
@@ -487,13 +531,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun showBootError(message: String) {
+    private fun showBootError(
+        message: String,
+        titleRes: Int = R.string.boot_error_title,
+    ) {
         if (bootErrorShown) return
         bootErrorShown = true
         overlay.animate().cancel()
         overlay.alpha = 1f
         overlay.visibility = View.VISIBLE
-        overlayTitle.setText(R.string.boot_error_title)
+        overlayTitle.setText(titleRes)
         overlayStatus.text = message
         overlayProgress.visibility = View.GONE
         overlayLog.text = sessionLogTail()
@@ -503,7 +550,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         overlayDetailsButton.visibility = View.VISIBLE
         overlayButtons.visibility = View.VISIBLE
         lastErrorReport = buildString {
-            appendLine(getString(R.string.boot_error_title))
+            appendLine(getString(titleRes))
             appendLine(message)
             appendLine()
             appendLine(sessionLogTail())
@@ -692,6 +739,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val REQUEST_POST_NOTIFICATIONS = 1001
         private const val BOOT_POLL_MS = 500L
         private const val BOOT_TIMEOUT_MS = 20_000L
+        private const val SESSION_WATCH_MS = 1_000L
 
         @Volatile
         private var instance: MainActivity? = null
