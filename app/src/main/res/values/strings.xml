@@ -145,6 +145,10 @@
     <string name="boot_error_exited">The session stopped before showing a picture (code %1$d).</string>
     <string name="boot_error_exited_unknown">The session stopped before showing a picture.</string>
     <string name="boot_error_timeout">No picture appeared after 20 seconds. The session may still be starting, or it may be stuck.</string>
+    <string name="session_stopped_title">Parch Linux stopped</string>
+    <string name="session_stopped_normal">The desktop session has ended.</string>
+    <string name="session_stopped_code">The desktop session ended unexpectedly (code %1$d).</string>
+    <string name="session_stopped_killed">The desktop session was killed. Android does this when an app uses too many background processes. To prevent it, turn on \"Disable child process restrictions\" in Developer options.</string>
     <string name="boot_technical_report">View technical report</string>
     <string name="boot_hide_report">Hide technical report</string>
     <string name="boot_compatible">Start in compatible mode (no GPU)</string>
