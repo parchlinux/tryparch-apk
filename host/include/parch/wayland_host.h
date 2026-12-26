@@ -46,7 +46,7 @@ struct Config {
     // mode can render at 0.75x while keeping the same logical size
     // (e.g. panel scale 2 -> render scale 1.5).  wl_output only
     // carries an integer scale, so the nearest integer is advertised
-    // there; the xdg configure size uses the exact value.
+    // there.  The toplevel configure size does not depend on it.
     double scale = 2.0;
     // Frame-callback pacing cap.  0 = fire callbacks immediately on
     // commit (tests).  Otherwise callbacks are released at most this

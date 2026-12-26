@@ -1086,7 +1086,12 @@ void send_toplevel_configure(Impl* impl, Surface* s) {
     p[0] = XDG_TOPLEVEL_STATE_MAXIMIZED;
     p[1] = XDG_TOPLEVEL_STATE_FULLSCREEN;
     p[2] = XDG_TOPLEVEL_STATE_ACTIVATED;
-    xdg_toplevel_send_configure(s->toplevel, impl->logical_width(), impl->logical_height(), &states);
+    // Surface-local size: render pixels over the client's buffer scale.
+    // wlroots (phoc) leaves that at 1 and uses this size as its pixel
+    // mode, so the output scale must not be applied here.
+    const int scale = std::max(1, s->buffer_scale);
+    xdg_toplevel_send_configure(s->toplevel, impl->cfg.width / scale,
+                                impl->cfg.height / scale, &states);
     wl_array_release(&states);
     xdg_surface_send_configure(s->xdg_surface, impl->next_serial());
 }
